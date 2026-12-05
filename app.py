@@ -9,6 +9,8 @@ import io
 import json
 import tempfile
 import datetime
+import hmac
+import hashlib
 import xlsxwriter.utility
 import gspread
 from oauth2client.service_account import ServiceAccountCredentials
@@ -44,14 +46,25 @@ for key, default in [
     if key not in st.session_state:
         st.session_state[key] = default
 
+# 管理員密碼改由 Streamlit Secrets 讀取 (admin_password = "...")，不再寫死在公開的程式碼裡
+def _get_admin_password():
+    try:
+        return str(st.secrets.get("admin_password", "") or "")
+    except Exception:
+        return ""
+
+ADMIN_PASSWORD = _get_admin_password()
+
 st.sidebar.markdown("### 🔒 系統權限")
 pwd = st.sidebar.text_input("輸入管理員密碼解鎖編輯模式", type="password")
-if pwd == "34561297":
+if ADMIN_PASSWORD and pwd and hmac.compare_digest(pwd, ADMIN_PASSWORD):
     demo_mode = False
     st.sidebar.success("🔓 已解鎖管理員模式")
 else:
     demo_mode = True
-    if pwd:
+    if not ADMIN_PASSWORD:
+        st.sidebar.warning("⚠️ 尚未在 Secrets 設定 admin_password，目前只能使用訪客模式。")
+    elif pwd:
         st.sidebar.error("❌ 密碼錯誤")
     else:
         st.sidebar.caption("👀 目前為訪客模式 (唯讀沙盒)")
@@ -112,16 +125,23 @@ def get_gs_client():
 
 ss = get_gs_client()
 
+@st.cache_resource(show_spinner=False)
+def _open_ws_cached(_ss, name, header):
+    """工作表物件快取：避免每次畫面重跑都重新向 Google 查詢分頁清單 (吃 API 讀取次數)。
+    發生例外時不會被快取，下次會重試。"""
+    try:
+        return _ss.worksheet(name)
+    except gspread.exceptions.WorksheetNotFound:
+        ws = _ss.add_worksheet(title=name, rows=500, cols=max(10, len(header)))
+        ws.append_row(list(header))
+        return ws
+
 def get_ws(ss, name, header):
     """取得指定名稱的工作表，不存在就自動建立並寫入表頭"""
     if ss is None:
         return None
     try:
-        return ss.worksheet(name)
-    except gspread.exceptions.WorksheetNotFound:
-        ws = ss.add_worksheet(title=name, rows=500, cols=max(10, len(header)))
-        ws.append_row(header)
-        return ws
+        return _open_ws_cached(ss, name, tuple(header))
     except Exception as e:
         st.error(f"工作表存取失敗 ({name}): {e}")
         return None
@@ -176,25 +196,43 @@ def add_site(ss, site_dict):
         ws.update('A1', [header])
     row = [str(site_dict.get(c, SITE_DEFAULTS.get(c, ''))) for c in header]
     ws.append_row(row)
-    st.cache_data.clear()
+    load_sites.clear()
+
+def update_site_fields(ss, site_id, updates):
+    """一次更新工地清單裡指定工地的多個欄位 (依實際表頭欄位定位)。
+    整批只讀 2 次、寫 1 次，避免一個欄位打一次 API 撞到 Google 每分鐘讀取上限。"""
+    ws = get_ws(ss, SITE_LIST_WS, SITE_COLUMNS)
+    if ws is None or not updates:
+        return False
+    header = ws.row_values(1)
+    changed = False
+    for field in updates:
+        if field not in header:
+            header.append(field)
+            changed = True
+    if changed:
+        ws.update('A1', [header])
+    id_col = header.index('site_id') + 1
+    id_values = ws.col_values(id_col)
+    row_num = None
+    for i, v in enumerate(id_values[1:], start=2):
+        if str(v).strip() == str(site_id).strip():
+            row_num = i
+            break
+    if row_num is None:
+        st.error(f"在工地清單找不到工地代碼 {site_id}")
+        return False
+    batch = []
+    for field, value in updates.items():
+        col_letter = xlsxwriter.utility.xl_col_to_name(header.index(field))
+        batch.append({'range': f"{col_letter}{row_num}", 'values': [[str(value)]]})
+    ws.batch_update(batch)
+    load_sites.clear()
+    return True
 
 def update_site_field(ss, site_id, field, value):
-    """更新工地清單裡指定工地的某一欄位 (依實際表頭欄位定位，避免新舊表格欄位順序不一致而寫錯欄)"""
-    ws = get_ws(ss, SITE_LIST_WS, SITE_COLUMNS)
-    if ws is None:
-        return
-    header = ws.row_values(1)
-    if field not in header:
-        header.append(field)
-        ws.update('A1', [header])
-    col_num = header.index(field) + 1
-    records = ws.get_all_records()
-    for i, r in enumerate(records):
-        if str(r.get('site_id')) == str(site_id):
-            row_num = i + 2  # +1 header, +1 一位起算
-            ws.update_cell(row_num, col_num, str(value))
-            break
-    st.cache_data.clear()
+    """更新單一欄位 (保留舊函式名稱相容)"""
+    return update_site_fields(ss, site_id, {field: value})
 
 df_sites = load_sites(ss)
 
@@ -257,6 +295,14 @@ MATCH_RADIUS = float(site_row['match_radius']) if str(site_row['match_radius']).
 DXF_LABEL_PATTERN = str(site_row.get('dxf_label_pattern', '') or '').strip()
 PILE_PREFIX = str(site_row.get('pile_number_prefix', '') or '').strip().upper()
 
+# 切換工地時清掉上一個工地的 A/B 機截圖選取，避免統計帶到別的工地
+if st.session_state.get('_sel_site') != site_id:
+    st.session_state.sel_a = []
+    st.session_state.sel_b = []
+    st.session_state.pop('pdf_out', None)
+    st.session_state.pop('xlsx_out', None)
+    st.session_state['_sel_site'] = site_id
+
 st.caption(f"📍 目前工地：**{sel_site_name}** (代碼: {site_id})　樁位總支數：{TOTAL_PILES}")
 
 if not demo_mode:
@@ -274,21 +320,50 @@ if not demo_mode:
             e_pattern = st.text_input("樁號文字格式規則 (正規表示式，選填)", value=DXF_LABEL_PATTERN,
                                        help="如果樁位符號旁邊有好幾行不同文字，填這個指定正確樁號的格式，例如 ^P\\d+$ 代表P開頭+數字。留空則維持「純抓最近文字」。")
             if st.form_submit_button("💾 儲存設定"):
-                update_site_field(ss, site_id, 'total_piles', e_total)
-                update_site_field(ss, site_id, 'pile_number_prefix', e_prefix)
-                update_site_field(ss, site_id, 'dxf_pile_source', e_source)
-                update_site_field(ss, site_id, 'dxf_pile_block', e_block)
-                update_site_field(ss, site_id, 'dxf_boundary_layer', e_layer)
-                update_site_field(ss, site_id, 'match_radius', e_radius)
-                update_site_field(ss, site_id, 'dxf_label_pattern', e_pattern)
-                st.success("✅ 已更新，重新整理套用新設定")
-                st.rerun()
+                ok = update_site_fields(ss, site_id, {
+                    'total_piles': e_total,
+                    'pile_number_prefix': e_prefix,
+                    'dxf_pile_source': e_source,
+                    'dxf_pile_block': e_block,
+                    'dxf_boundary_layer': e_layer,
+                    'match_radius': e_radius,
+                    'dxf_label_pattern': e_pattern,
+                })
+                if ok:
+                    st.success("✅ 已更新，重新整理套用新設定")
+                    st.rerun()
 
 HIST_WS_NAME = f"{site_id}_施工明細"
 SETTINGS_WS_NAME = f"{site_id}_系統設定"
 EXTRA_WS_NAME = f"{site_id}_額外樁位"
 HIST_COLUMNS = ['樁號', '施工日期', '機台', '施作順序', 'X', 'Y']
 EXTRA_COLUMNS = ['樁號', 'X', 'Y']
+
+def _records_to_hist_df(records):
+    if not records:
+        return pd.DataFrame(columns=HIST_COLUMNS)
+    df = pd.DataFrame(records)
+    for c in HIST_COLUMNS:
+        if c not in df.columns:
+            df[c] = ''
+    df['樁號'] = df['樁號'].astype(str).str.upper().str.strip()
+    return df
+
+def fetch_history_fresh(ss, ws_name):
+    """直接向雲端讀最新施工明細 (不經快取)，寫入前用來做重複檢查與順序編號"""
+    ws = get_ws(ss, ws_name, HIST_COLUMNS)
+    if ws is None:
+        return pd.DataFrame(columns=HIST_COLUMNS)
+    try:
+        return _records_to_hist_df(ws.get_all_records())
+    except Exception as e:
+        st.error(f"讀取施工明細失敗: {e}")
+        return pd.DataFrame(columns=HIST_COLUMNS)
+
+@st.cache_data(ttl=60, show_spinner=False)
+def load_history(_ss, ws_name):
+    """施工明細快取 60 秒：拉滑桿、點地圖不會每次都重讀整張表。寫入後會主動清除。"""
+    return fetch_history_fresh(_ss, ws_name)
 
 # ============================================================
 # 樁位/邊界資料來源：DXF 自動讀取 或 舊版 CSV 上傳
@@ -549,7 +624,7 @@ def save_piles_to_sheet(ss, site_id, piles_df):
     else:
         rows = [PILE_DATA_COLUMNS] + piles_df[PILE_DATA_COLUMNS].astype(str).values.tolist()
         ws.append_rows(rows)
-    st.cache_data.clear()
+    load_piles_from_sheet.clear()
 
 @st.cache_data(ttl=300)
 def load_piles_from_sheet(_ss, site_id):
@@ -579,7 +654,7 @@ def save_boundary_to_sheet(ss, site_id, loops):
         ws.append_row(BOUNDARY_COLUMNS)
     else:
         ws.append_rows(rows)
-    st.cache_data.clear()
+    load_boundary_from_sheet.clear()
 
 @st.cache_data(ttl=300)
 def load_boundary_from_sheet(_ss, site_id):
@@ -626,21 +701,23 @@ with st.expander("📐 樁位圖 / 邊界圖 資料來源設定", expanded=df_ba
 
             if df_layer_scan is not None:
                 st.markdown("**各圖層的圖元數量：**")
-                st.dataframe(df_layer_scan, use_container_width=True, height=200)
+                st.dataframe(df_layer_scan, width='stretch', height=200)
 
                 st.markdown("**直接套用，不用打字/複製貼上 (避免打錯字)：**")
+                if demo_mode:
+                    st.caption("👀 訪客模式只能查看掃描結果，套用設定需要管理員密碼。")
 
                 layer_options = sorted(df_layer_scan['圖層'].unique().tolist())
                 cL1, cL2 = st.columns(2)
                 with cL1:
                     pick_layer_for_pile = st.selectbox("選一個圖層 → 套用為「圖塊名稱/圖層名稱」欄位 (適用圓形/點模式)", [''] + layer_options, key=f"pick_layer_pile_{site_id}")
-                    if pick_layer_for_pile and st.button("✅ 套用為樁位圖層", key=f"apply_layer_pile_{site_id}"):
+                    if pick_layer_for_pile and not demo_mode and st.button("✅ 套用為樁位圖層", key=f"apply_layer_pile_{site_id}"):
                         update_site_field(ss, site_id, 'dxf_pile_block', pick_layer_for_pile)
                         st.success(f"已套用：{pick_layer_for_pile}")
                         st.rerun()
                 with cL2:
                     pick_layer_for_boundary = st.selectbox("選一個圖層 → 套用為「開挖邊界圖層」", [''] + layer_options, key=f"pick_layer_boundary_{site_id}")
-                    if pick_layer_for_boundary and st.button("✅ 套用為邊界圖層", key=f"apply_layer_boundary_{site_id}"):
+                    if pick_layer_for_boundary and not demo_mode and st.button("✅ 套用為邊界圖層", key=f"apply_layer_boundary_{site_id}"):
                         update_site_field(ss, site_id, 'dxf_boundary_layer', pick_layer_for_boundary)
                         st.success(f"已套用：{pick_layer_for_boundary}")
                         st.rerun()
@@ -649,10 +726,10 @@ with st.expander("📐 樁位圖 / 邊界圖 資料來源設定", expanded=df_ba
                 if df_block_scan is None or df_block_scan.empty:
                     st.caption("這份DXF裡沒有任何圖塊(INSERT)，如果樁位是圓形/點，請用上面的圖層清單選取。")
                 else:
-                    st.dataframe(df_block_scan, use_container_width=True, height=200)
+                    st.dataframe(df_block_scan, width='stretch', height=200)
                     block_options = df_block_scan['圖塊名稱'].unique().tolist()
                     pick_block = st.selectbox("選一個圖塊名稱 → 套用為「圖塊名稱」欄位 (適用圖塊模式)", [''] + block_options, key=f"pick_block_{site_id}")
-                    if pick_block and st.button("✅ 套用為樁位圖塊", key=f"apply_block_{site_id}"):
+                    if pick_block and not demo_mode and st.button("✅ 套用為樁位圖塊", key=f"apply_block_{site_id}"):
                         update_site_field(ss, site_id, 'dxf_pile_block', pick_block)
                         st.success(f"已套用：{pick_block}")
                         st.rerun()
@@ -690,9 +767,8 @@ with st.expander("📐 樁位圖 / 邊界圖 資料來源設定", expanded=df_ba
 
         # 換圖前檢查：已經登錄過的樁號，在這次新解析的結果裡還找不找得到
         try:
-            existing_ws = get_ws(ss, HIST_WS_NAME, HIST_COLUMNS)
-            existing_records = existing_ws.get_all_records() if existing_ws else []
-            logged_piles = set(str(r.get('樁號', '')).upper().strip() for r in existing_records if r.get('樁號'))
+            _hist_for_check = load_history(ss, HIST_WS_NAME)
+            logged_piles = set(p for p in _hist_for_check['樁號'].astype(str).str.upper().str.strip() if p)
         except Exception:
             logged_piles = set()
 
@@ -738,14 +814,14 @@ def save_extra_piles(ss, ws_name, df):
     ws.clear()
     rows = [EXTRA_COLUMNS] + df[EXTRA_COLUMNS].astype(str).values.tolist()
     ws.append_rows(rows)
-    st.cache_data.clear()
+    load_extra_piles.clear()
 
 df_extra = load_extra_piles(ss, EXTRA_WS_NAME)
 
 with st.expander("➕ 額外樁位管理 (DXF/CSV 抓不到、需人工補充的樁位，如場外預留樁)", expanded=False):
     edited_extra = st.data_editor(
         df_extra if not df_extra.empty else pd.DataFrame(columns=EXTRA_COLUMNS),
-        num_rows="dynamic", use_container_width=True, key=f"extra_editor_{site_id}",
+        num_rows="dynamic", width='stretch', key=f"extra_editor_{site_id}",
         disabled=demo_mode
     )
     if not demo_mode:
@@ -847,29 +923,18 @@ if "pdf_loc_note_right" not in st.session_state or st.session_state.get('_last_s
 # ============================================================
 # 施工明細 (每工地各自一張分頁)
 # ============================================================
-def fetch_current_data(sh_main):
-    if sh_main is None:
-        return pd.DataFrame(columns=HIST_COLUMNS)
-    try:
-        records = sh_main.get_all_records()
-        if not records:
-            return pd.DataFrame(columns=HIST_COLUMNS)
-        df = pd.DataFrame(records)
-        df['樁號'] = df['樁號'].astype(str).str.upper().str.strip()
-        return df
-    except Exception:
-        return pd.DataFrame(columns=HIST_COLUMNS)
-
 sh_main = get_ws(ss, HIST_WS_NAME, HIST_COLUMNS)
-df_history_cloud = fetch_current_data(sh_main)
+df_history_cloud = load_history(ss, HIST_WS_NAME).copy()
 
 if 'df_history_local' not in st.session_state or st.session_state.get('_hist_site') != site_id or not demo_mode:
     st.session_state.df_history_local = df_history_cloud.copy()
     st.session_state['_hist_site'] = site_id
 
-df_history_full = st.session_state.df_history_local if demo_mode else df_history_cloud
+df_history_full = (st.session_state.df_history_local if demo_mode else df_history_cloud).copy()
 if not df_history_full.empty:
     df_history_full['施工日期_DT'] = pd.to_datetime(df_history_full['施工日期'], errors='coerce')
+else:
+    df_history_full['施工日期_DT'] = pd.Series(dtype='datetime64[ns]')
 
 # ============================================================
 # 樁號區間解析 (通用版：任何「英文字首+數字」區間都支援)
@@ -919,15 +984,16 @@ machine = c2.radio("機台", ["A車", "B車"], horizontal=True)
 mode = c3.radio("模式", ["4支一循環", "2支一循環", "單支施作"], horizontal=True)
 step = 4 if "4支" in mode else (2 if "2支" in mode else 1)
 
-def save_data(piles):
+def save_data(piles, hist_df):
     if not piles:
         return
-    m_data = df_history_full[df_history_full['機台'] == machine]
-    seq = 0 if m_data.empty else pd.to_numeric(m_data['施作順序'], errors='coerce').max()
+    m_data = hist_df[hist_df['機台'] == machine]
+    seq = pd.to_numeric(m_data['施作順序'], errors='coerce').max() if not m_data.empty else 0
+    seq = 0 if pd.isna(seq) else int(seq)
     new_d = []
     for p in piles:
         p = p.upper().strip()
-        if p not in df_history_full['樁號'].values:
+        if p not in hist_df['樁號'].values:
             seq += 1
             if df_base is not None and not df_base.empty:
                 b = df_base[df_base['樁號'] == p]
@@ -944,19 +1010,82 @@ def save_data(piles):
         else:
             if sh_main is not None:
                 sh_main.append_rows(new_d)
+                load_history.clear()
+                st.toast(f"✅ 已登錄 {len(new_d)} 支")
                 st.rerun()
 
 def process_and_save(plist):
     if not plist:
         return
-    clean_plist = list(dict.fromkeys([p.upper().strip() for p in plist]))
-    existing_piles = set(df_history_full['樁號'].values)
+    clean_plist = list(dict.fromkeys([p.upper().strip() for p in plist if p and p.strip()]))
+
+    # 1) 樁號必須存在於樁位圖 (防止打錯字，例如 P1O、P2600 被默默寫成座標 0,0)
+    if df_base is not None and not df_base.empty:
+        valid_piles = set(df_base['樁號'].astype(str).str.upper().str.strip())
+        unknown = [p for p in clean_plist if p not in valid_piles]
+        if unknown:
+            unk_str = ", ".join(unknown[:30]) + (" ..." if len(unknown) > 30 else "")
+            st.error(f"🛑 **登錄暫停！** 以下 {len(unknown)} 個樁號不在這個工地的樁位圖上：【 **{unk_str}** 】\n\n"
+                     f"請確認是否打錯字。如果是圖上沒有的樁 (例如場外預留樁)，請先到上方「➕ 額外樁位管理」補上座標。")
+            return
+    else:
+        st.warning("⚠️ 這個工地還沒有樁位圖資料，無法檢查樁號是否打錯，紀錄會以座標 (0,0) 寫入。")
+
+    # 2) 重複檢查：管理員模式寫入前重新讀一次雲端最新資料，避免兩人同時登錄造成重複或順序號衝突
+    hist_now = df_history_full if demo_mode else fetch_history_fresh(ss, HIST_WS_NAME)
+    existing_piles = set(hist_now['樁號'].values)
     duplicates = [p for p in clean_plist if p in existing_piles]
     if duplicates:
         dup_str = ", ".join(duplicates)
         st.error(f"🛑 **登錄暫停！** 檢測到以下樁號已存在於資料庫中：【 **{dup_str}** 】\n\n為避免資料異常，已暫停本次寫入，請修改確認後再重新登錄。")
     else:
-        save_data(clean_plist)
+        save_data(clean_plist, hist_now)
+
+def renumber_sequences(df):
+    """依 機台 → 施工日期 → 原施作順序 重新編排連號 (刪除紀錄後不會跳號)"""
+    if df.empty:
+        return df
+    df = df.copy()
+    df['_dt'] = pd.to_datetime(df['施工日期'], errors='coerce')
+    df['_seq'] = pd.to_numeric(df['施作順序'], errors='coerce')
+    df = df.sort_values(['機台', '_dt', '_seq'], na_position='last')
+    df['施作順序'] = df.groupby('機台').cumcount() + 1
+    return df.drop(columns=['_dt', '_seq']).sort_index()
+
+def delete_history_records(piles_to_delete, renumber=True):
+    """刪除指定樁號的施工紀錄。先覆寫新內容、再清掉多出來的尾巴列，過程中不會出現整張表被清空的空窗。"""
+    targets = set(p.upper().strip() for p in piles_to_delete)
+    if demo_mode:
+        local = st.session_state.df_history_local
+        local = local[~local['樁號'].isin(targets)]
+        if renumber:
+            local = renumber_sequences(local)
+        st.session_state.df_history_local = local.reset_index(drop=True)
+        st.toast("👀 沙盒試用：僅刪除網頁暫存資料，後台無變動。")
+        return True
+    if sh_main is None:
+        return False
+    all_values = sh_main.get_all_values()
+    if not all_values:
+        return False
+    header = all_values[0]
+    old_rows = all_values[1:]
+    if '樁號' not in header:
+        st.error("施工明細表頭找不到「樁號」欄位，無法刪除。")
+        return False
+    df_all = pd.DataFrame(old_rows, columns=header)
+    df_keep = df_all[~df_all['樁號'].astype(str).str.upper().str.strip().isin(targets)]
+    if renumber and {'機台', '施作順序', '施工日期'}.issubset(df_keep.columns):
+        df_keep = renumber_sequences(df_keep)
+    new_rows = df_keep.astype(str).values.tolist()
+    sh_main.update('A1', [header] + new_rows, value_input_option='USER_ENTERED')
+    if len(old_rows) > len(new_rows):
+        first_blank = len(new_rows) + 2
+        last_row = len(old_rows) + 1
+        last_col = xlsxwriter.utility.xl_col_to_name(len(header) - 1)
+        sh_main.batch_clear([f"A{first_blank}:{last_col}{last_row}"])
+    load_history.clear()
+    return True
 
 t1, t2 = st.tabs(["🎯 推算", "✏️ 手動"])
 with t1:
@@ -982,6 +1111,27 @@ with t2:
         if st.form_submit_button("執行登錄"):
             process_and_save(parse_range_generic(raw, TOTAL_PILES, PILE_PREFIX))
 
+with st.expander("🗑️ 刪除 / 更正登錄紀錄 (登錯樁號時使用)", expanded=False):
+    if df_history_full.empty:
+        st.caption("目前沒有任何登錄紀錄。")
+    else:
+        _h = df_history_full.copy()
+        _h['_seq_num'] = pd.to_numeric(_h['施作順序'], errors='coerce')
+        _h = _h.sort_values(['施工日期_DT', '_seq_num'], ascending=False, na_position='last')
+        latest_day = _h['施工日期'].iloc[0]
+        latest_day_piles = _h[_h['施工日期'] == latest_day]['樁號'].tolist()
+        st.caption(f"最近一天登錄 ({latest_day})：{', '.join(latest_day_piles[:40])}" + (" ..." if len(latest_day_piles) > 40 else ""))
+        all_logged = _h['樁號'].tolist()
+        to_delete = st.multiselect("選擇要刪除的樁號 (可直接打字搜尋)", all_logged, key=f"del_sel_{site_id}")
+        do_renumber = st.checkbox("刪除後重新編排施作順序 (避免跳號)", value=True, key=f"del_renum_{site_id}")
+        confirm_del = st.checkbox("我確認要刪除以上紀錄 (刪除後無法復原)", key=f"del_confirm_{site_id}")
+        if st.button("🗑️ 刪除選取紀錄", disabled=not (to_delete and confirm_del), key=f"del_btn_{site_id}"):
+            if delete_history_records(to_delete, do_renumber):
+                st.success(f"✅ 已刪除 {len(to_delete)} 筆紀錄")
+                st.rerun()
+        if demo_mode:
+            st.caption("👀 訪客模式刪除只影響網頁暫存，不會動到雲端資料。")
+
 st.divider()
 
 st.markdown("### 🔍 歷史狀態查詢 (時光機)")
@@ -1004,7 +1154,7 @@ if not df_history_full.empty:
         q_b = len(df_date_filtered[df_date_filtered['機台'].astype(str).str.upper().str.contains('B')])
         st.info(f"📅 【{selected_query_date} 當日施作明細】 共 {len(df_date_filtered)} 支 (A機：{q_a} 支，B機：{q_b} 支)")
         with st.expander("點擊展開當日打設清單"):
-            st.dataframe(df_date_filtered[['樁號', '機台', '施作順序', '施工日期']], use_container_width=True)
+            st.dataframe(df_date_filtered[['樁號', '機台', '施作順序', '施工日期']], width='stretch')
 
 total_done_auto = len(df_history_plot)
 total_perc = (total_done_auto / TOTAL_PILES) * 100 if TOTAL_PILES > 0 else 0
@@ -1095,7 +1245,7 @@ fig_web.update_layout(xaxis_visible=False, yaxis=dict(scaleanchor="x", scalerati
 
 st.subheader("🗺️ 網頁選取區 (框選或輸入以擷取局部圖)")
 try:
-    selection_event = st.plotly_chart(fig_web, use_container_width=True, config={'scrollZoom': True}, on_select="rerun", selection_mode=('box', 'lasso'))
+    selection_event = st.plotly_chart(fig_web, width='stretch', config={'scrollZoom': True}, on_select="rerun", selection_mode=('box', 'lasso'))
     selected_piles = [pt["customdata"][0] for pt in selection_event["selection"]["points"]] if selection_event and "selection" in selection_event and selection_event["selection"]["points"] else []
 except Exception:
     selected_piles = []
@@ -1123,7 +1273,7 @@ with c_btn2:
 
 with c_btn3:
     st.markdown("**🗑️ 重新設定**")
-    if st.button("清除所有截圖", use_container_width=True): st.session_state.sel_a = []; st.session_state.sel_b = []; st.rerun()
+    if st.button("清除所有截圖", width='stretch'): st.session_state.sel_a = []; st.session_state.sel_b = []; st.rerun()
 
 st.info(f"當前 PDF 暫存狀態：A機截圖區包含 {len(st.session_state.sel_a)} 支樁 | B機截圖區包含 {len(st.session_state.sel_b)} 支樁")
 
@@ -1361,19 +1511,51 @@ if not df_history_plot.empty or not df_p.empty:
             fig.text(pos_loc_x_left, pos_loc_y_left, st.session_state.pdf_loc_note_left, fontsize=55 * fig_scale, fontweight='bold', ha='center')
             return fig
 
-        pdf_fig = create_pdf_figure(); st.divider()
+        # PDF 只在按下按鈕時才產生 (matplotlib + adjustText 很耗時，不再每次拉滑桿/點地圖就重畫)
+        _sig_src = repr((
+            site_id, str(selected_query_date), sorted(st.session_state.sel_a), sorted(st.session_state.sel_b),
+            show_seq, use_adjust_text, st.session_state.pdf_loc_note_right, st.session_state.pdf_loc_note_left,
+            st.session_state.pdf_week_est, fig_scale, marker_size, lbl_fontsize, text_offset,
+            pos_title_y, pos_info_x, pos_info_y, pos_loc_x, pos_loc_y, pos_loc_x_left, pos_loc_y_left,
+            pos_leg_x, pos_leg_y, pos_img_a_x, pos_img_a_y, pos_img_a_w, pos_img_b_x, pos_img_b_y, pos_img_b_w,
+            len(df_history_plot), df_p[['樁號', '狀態', '標籤']].to_csv(index=False) if not df_p.empty else '',
+            len(boundary_loops),
+        ))
+        pdf_sig = hashlib.md5(_sig_src.encode('utf-8')).hexdigest()
+
+        st.divider()
+        st.markdown("### 📄 PDF 報表")
         if ADJUSTTEXT_READY and use_adjust_text:
             st.caption("✅ 文字防重疊模組 (adjustText) 已啟用")
         elif ADJUSTTEXT_READY and not use_adjust_text:
             st.caption("🔧 文字防重疊模組已手動關閉，目前使用左側「文字離圓圈距離」等手動設定固定擺放")
         else:
             st.caption("⚠️ 文字防重疊模組 (adjustText) 未安裝成功，目前使用備援手動偏移。請確認 requirements.txt 內有 adjustText 並重新 Reboot App。")
-        st.pyplot(pdf_fig)
-        buf = io.BytesIO(); pdf_fig.savefig(buf, format='pdf', bbox_inches='tight'); plt.close(pdf_fig)
-        st.sidebar.markdown("### 📥 下載區")
+
         has_local_download = bool(st.session_state.sel_a) or bool(st.session_state.sel_b)
-        pdf_btn_text = "🔴 匯出 PDF 報表 (局部圖)" if has_local_download else "🔴 匯出 PDF 報表 (全區圖)"
-        st.sidebar.download_button(pdf_btn_text, buf.getvalue(), f"{site_id}_Plan_{pdf_report_date}.pdf", type="primary")
+        gen_label = "🖼️ 產生 / 更新 PDF (局部圖)" if has_local_download else "🖼️ 產生 / 更新 PDF (全區圖)"
+        if st.button(gen_label, type="primary", key="gen_pdf_btn"):
+            with st.spinner("繪製 PDF 中 (樁位多時需要幾秒)..."):
+                pdf_fig = create_pdf_figure()
+                buf_pdf = io.BytesIO(); pdf_fig.savefig(buf_pdf, format='pdf', bbox_inches='tight')
+                buf_png = io.BytesIO(); pdf_fig.savefig(buf_png, format='png', bbox_inches='tight', dpi=60)
+                plt.close(pdf_fig)
+            st.session_state.pdf_out = {
+                'sig': pdf_sig, 'pdf': buf_pdf.getvalue(), 'png': buf_png.getvalue(),
+                'name': f"{site_id}_Plan_{pdf_report_date}.pdf",
+            }
+
+        pdf_out = st.session_state.get('pdf_out')
+        if pdf_out:
+            if pdf_out['sig'] != pdf_sig:
+                st.warning("⚠️ 資料或排版設定已變更，下面是舊的預覽。請按上方按鈕重新產生。")
+            st.image(pdf_out['png'], width='stretch')
+            st.sidebar.markdown("### 📥 下載區")
+            st.sidebar.download_button("🔴 下載 PDF 報表", pdf_out['pdf'], pdf_out['name'], type="primary")
+            if pdf_out['sig'] != pdf_sig:
+                st.sidebar.caption("⚠️ 這份 PDF 不是最新設定，請到主畫面重新產生。")
+        else:
+            st.caption("💡 調整好左側排版後，按上方按鈕產生 PDF 預覽與下載檔。")
 
     def xl_gen(h_df, p_df):
         out = io.BytesIO()
@@ -1396,4 +1578,17 @@ if not df_history_plot.empty or not df_p.empty:
             ch.set_x_axis({'visible': False}); ch.set_y_axis({'visible': False}); ws.insert_chart('B2', ch)
         return out.getvalue()
 
-    st.sidebar.download_button("🟢 匯出 Excel (全區報表)", xl_gen(df_history_plot, df_p), f"{site_id}_Report_{pdf_report_date}.xlsx")
+    # Excel 也改成按了才產生
+    xl_sig = hashlib.md5(repr((site_id, str(selected_query_date), len(df_history_plot),
+                               df_p[['樁號', '狀態', '標籤']].to_csv(index=False) if not df_p.empty else '')).encode('utf-8')).hexdigest()
+    if st.sidebar.button("🟢 產生 Excel (全區報表)", key="gen_xlsx_btn"):
+        with st.spinner("產生 Excel 中..."):
+            st.session_state.xlsx_out = {
+                'sig': xl_sig, 'data': xl_gen(df_history_plot.drop(columns=['施工日期_DT'], errors='ignore'), df_p),
+                'name': f"{site_id}_Report_{pdf_report_date}.xlsx",
+            }
+    xlsx_out = st.session_state.get('xlsx_out')
+    if xlsx_out:
+        st.sidebar.download_button("⬇️ 下載 Excel", xlsx_out['data'], xlsx_out['name'])
+        if xlsx_out['sig'] != xl_sig:
+            st.sidebar.caption("⚠️ 資料已變更，這份 Excel 不是最新的，請重新產生。")
