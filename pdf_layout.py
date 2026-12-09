@@ -22,6 +22,7 @@ FIG_W, FIG_H = 24.0, 16.0           # PDF 基準尺寸 (英吋)，實際會再�
 FIG_ASPECT = FIG_W / FIG_H          # 1.5
 MARGIN = 0.015                      # 四周留白 (比例)
 GRID_X, GRID_Y = 180, 120           # 自動排版用的空間網格
+PREVIEW_PX = 3000                   # 拖曳預覽整張圖的像素寬 (約螢幕寬 1500px × 2 倍高解析度)
 
 TEXT_IDS = ["title", "info", "legend", "note_r", "note_l"]
 LABELS = {
@@ -84,7 +85,7 @@ def draw_text_element(fig, elem_id, spec, x, y_top_left, fig_scale, marker_size=
                     linespacing=linespacing, ha="left", va="top")
 
 
-def render_text_png(elem_id, spec, fig_scale, marker_size=180, font_name=None, dpi=30):
+def render_text_png(elem_id, spec, fig_scale, marker_size=180, font_name=None, dpi=None):
     """回傳 (png_bytes, w比例, h比例)；內容是空的就回傳 None"""
     if font_name:
         plt.rcParams["font.family"] = font_name
@@ -99,13 +100,16 @@ def render_text_png(elem_id, spec, fig_scale, marker_size=180, font_name=None, d
         w = bb.width / fig.dpi / fw
         h = bb.height / fig.dpi / fh
         buf = io.BytesIO()
+        # 預覽畫布約 1500px 寬，乘 2 給高解析度螢幕；跟 fig_scale 無關，換算成每英吋點數
+        if dpi is None:
+            dpi = PREVIEW_PX / fw
         fig.savefig(buf, format="png", dpi=dpi, transparent=True, bbox_inches="tight", pad_inches=0)
         return buf.getvalue(), float(w), float(h)
     finally:
         plt.close(fig)
 
 
-def render_map_png(draw_fn, box_w, box_h, fig_scale, font_name=None, px_width=520):
+def render_map_png(draw_fn, box_w, box_h, fig_scale, font_name=None, px_width=None):
     """把一張樁位圖畫成 PNG (給拖曳編輯器預覽用)。draw_fn(ax) 由主程式提供。"""
     if font_name:
         plt.rcParams["font.family"] = font_name
@@ -116,6 +120,8 @@ def render_map_png(draw_fn, box_w, box_h, fig_scale, font_name=None, px_width=52
         ax = fig.add_axes([0, 0, 1, 1])
         draw_fn(ax)
         buf = io.BytesIO()
+        if px_width is None:
+            px_width = min(max(box_w * PREVIEW_PX, 600), PREVIEW_PX)
         fig.savefig(buf, format="png", dpi=max(px_width / w_in, 4), transparent=True)
         return buf.getvalue()
     finally:

@@ -1653,8 +1653,11 @@ if not df_history_plot.empty or not df_p.empty:
                 kz = zoom_k(eid, pw, ph)
                 sig = hashlib.md5(repr((eid, tdf[['樁號', '狀態', '純順序']].to_csv(index=False), len(boundary_loops),
                                         fig_scale, marker_size, lbl_fontsize, text_offset, show_seq, today_state_key, kz)).encode()).hexdigest()
-                img = _map_preview(eid, sig, pw, ph, float(fig_scale), font_name,
-                                   lambda ax, _t=tdf, _k=kz: draw_pdf_axis(ax, _t, df_p, _k, show_seq, False))
+                # 今日樁號不多時，預覽也開防重疊，才會跟 PDF 長得一樣；太多時為了速度先關掉
+                _n_lbl = int((tdf['狀態'] == today_state_key).sum()) if today_state_key else 0
+                _pv_adjust = bool(use_adjust_text and _n_lbl <= 60)
+                img = _map_preview(eid, sig + str(_pv_adjust), pw, ph, float(fig_scale), font_name,
+                                   lambda ax, _t=tdf, _k=kz, _ad=_pv_adjust: draw_pdf_axis(ax, _t, df_p, _k, show_seq, _ad))
                 item.update(kind='map', img=img, resizable=True, caption=MAP_CAPTIONS.get(eid, ''))
             editor_items.append(item)
 
