@@ -921,19 +921,22 @@ def save_settings(ss, ws_name, settings_dict):
 if 'ui_settings' not in st.session_state or st.session_state.get('ui_settings_site') != site_id:
     st.session_state.ui_settings = load_settings(ss, SETTINGS_WS_NAME, site_row)
     st.session_state.ui_settings_site = site_id
-    # PDF 排版：手動拖曳過的排版 (依 全區/A/B/AB 四種模式各存一份) + 是否自動排版
+s = st.session_state.ui_settings
+
+# PDF 排版：手動拖曳過的排版 (依 全區/A/B/AB 四種模式各存一份) + 是否自動排版
+# 換工地、或舊的瀏覽器分頁還沒有這兩個值時，都從設定重新讀取
+if st.session_state.get('pdf_layout_site') != site_id or 'pdf_layouts' not in st.session_state or 'pdf_auto' not in st.session_state:
     try:
-        _lj = json.loads(st.session_state.ui_settings.get('layout_json') or '{}')
+        _lj = json.loads(s.get('layout_json') or '{}')
         st.session_state.pdf_layouts = _lj if isinstance(_lj, dict) else {}
     except Exception:
         st.session_state.pdf_layouts = {}
-    _la = st.session_state.ui_settings.get('layout_auto', 1)
+    _la = s.get('layout_auto', 1)
     try:
         st.session_state.pdf_auto = bool(int(float(_la))) if str(_la).strip() != '' else True
     except Exception:
         st.session_state.pdf_auto = True
-
-s = st.session_state.ui_settings
+    st.session_state.pdf_layout_site = site_id
 
 if "pdf_loc_note_right" not in st.session_state or st.session_state.get('_last_site') != site_id:
     st.session_state["pdf_loc_note_right"] = s['pdf_loc_note_right']
