@@ -1241,8 +1241,43 @@ def get_local_stats(sel_list, p_df):
     done = len(sub[sub['狀態'] != '未完成'])
     return done, total
 
-local_a_done, local_a_total = get_local_stats(st.session_state.sel_a, df_p)
-local_b_done, local_b_total = get_local_stats(st.session_state.sel_b, df_p)
+def _typical_spacing(p_df):
+    """相鄰樁 (依樁號順序) 的中位距離，用來決定自動截圖要往外多留多少"""
+    if p_df is None or len(p_df) < 2:
+        return 1000.0
+    d = np.hypot(np.diff(p_df['X'].to_numpy(float)), np.diff(p_df['Y'].to_numpy(float)))
+    d = d[d > 0]
+    return float(np.median(d)) if len(d) else 1000.0
+
+def auto_machine_ranges(hist, p_df, basis='week'):
+    """依本日/本週施作位置，自動框出 A機、B機 各自的作業範圍 (含周邊未施作的樁當參考)"""
+    if hist is None or hist.empty or p_df is None or p_df.empty:
+        return [], []
+    hist = hist.dropna(subset=['施工日期_DT'])
+    if hist.empty:
+        return [], []
+    latest = hist['施工日期_DT'].max()
+    monday = latest - pd.Timedelta(days=latest.weekday())
+    week_rows = hist[hist['施工日期_DT'] >= monday]
+    day_rows = hist[hist['施工日期_DT'] == latest]
+    spacing = _typical_spacing(p_df)
+    out = []
+    for key in ['A', 'B']:
+        rows = day_rows if basis == 'day' else week_rows
+        mrows = rows[rows['機台'].astype(str).str.upper().str.contains(key)]
+        if mrows.empty and basis == 'day':   # 這台今天沒做，改抓它本週的位置
+            mrows = week_rows[week_rows['機台'].astype(str).str.upper().str.contains(key)]
+        work = p_df[p_df['樁號'].isin(mrows['樁號'])]
+        if work.empty:
+            out.append([])
+            continue
+        x0, x1 = work['X'].min(), work['X'].max()
+        y0, y1 = work['Y'].min(), work['Y'].max()
+        margin = max(0.25 * max(x1 - x0, y1 - y0), 4 * spacing)
+        inside = p_df[(p_df['X'] >= x0 - margin) & (p_df['X'] <= x1 + margin) &
+                      (p_df['Y'] >= y0 - margin) & (p_df['Y'] <= y1 + margin)]
+        out.append(inside['樁號'].tolist())
+    return out[0], out[1]
 
 st.divider()
 
@@ -1299,7 +1334,26 @@ with c_btn3:
     st.markdown("**🗑️ 重新設定**")
     if st.button("清除所有截圖", width='stretch'): st.session_state.sel_a = []; st.session_state.sel_b = []; st.rerun()
 
-st.info(f"當前 PDF 暫存狀態：A機截圖區包含 {len(st.session_state.sel_a)} 支樁 | B機截圖區包含 {len(st.session_state.sel_b)} 支樁")
+# ---------- PDF 圖面範圍：手動截圖 > 自動 (依施作位置分 A/B 機) > 全區 ----------
+PDF_RANGE_OPTIONS = ["🤖 自動：本週施作位置 (分A/B機)", "🤖 自動：本日施作位置 (分A/B機)", "🗺️ 全區圖"]
+pdf_range_mode = st.radio("📄 PDF 圖面範圍 (沒有手動截圖時使用)", PDF_RANGE_OPTIONS, horizontal=True, key="pdf_range_mode")
+manual_sel = bool(st.session_state.sel_a) or bool(st.session_state.sel_b)
+if manual_sel:
+    eff_sel_a, eff_sel_b = list(st.session_state.sel_a), list(st.session_state.sel_b)
+    st.info(f"✋ PDF 使用【手動截圖】：A機 {len(eff_sel_a)} 支 | B機 {len(eff_sel_b)} 支　(按「清除所有截圖」可回到自動範圍)")
+elif pdf_range_mode == PDF_RANGE_OPTIONS[2]:
+    eff_sel_a, eff_sel_b = [], []
+    st.info("🗺️ PDF 使用【全區圖】")
+else:
+    _basis = 'day' if pdf_range_mode == PDF_RANGE_OPTIONS[1] else 'week'
+    eff_sel_a, eff_sel_b = auto_machine_ranges(df_history_plot, df_p, _basis)
+    if eff_sel_a or eff_sel_b:
+        st.info(f"🤖 PDF 自動依{'本日' if _basis == 'day' else '本週'}施作位置截圖：A機範圍 {len(eff_sel_a)} 支 | B機範圍 {len(eff_sel_b)} 支")
+    else:
+        st.info("🗺️ 這段期間沒有施作紀錄，PDF 先使用全區圖")
+
+local_a_done, local_a_total = get_local_stats(eff_sel_a, df_p)
+local_b_done, local_b_total = get_local_stats(eff_sel_b, df_p)
 
 if not df_history_plot.empty or not df_p.empty:
     st.sidebar.markdown("### 📄 PDF 報表文字內容")
@@ -1378,7 +1432,7 @@ if not df_history_plot.empty or not df_p.empty:
             ax.plot(loop_x, loop_y, color='#E0E0E0', linewidth=2, zorder=1)
 
         states, colors = state_colors(global_df)
-        msize = marker_size * scale_factor
+        msize = marker_size * scale_factor ** 2   # scale_factor 是「直徑」倍率，面積要平方
         fsize = lbl_fontsize * scale_factor
         offset = text_offset * scale_factor
 
@@ -1493,15 +1547,15 @@ if not df_history_plot.empty or not df_p.empty:
             png, w, h = res
             return pl.b64(png), w, h
 
-        has_a, has_b = bool(st.session_state.sel_a), bool(st.session_state.sel_b)
+        has_a, has_b = bool(eff_sel_a), bool(eff_sel_b)
         lay_mode = pl.layout_mode(has_a, has_b)
         map_ids = pl.map_ids_for(has_a, has_b)
 
         def map_target(mid):
             if mid == 'map_a':
-                return df_p[df_p['樁號'].isin(st.session_state.sel_a)]
+                return df_p[df_p['樁號'].isin(eff_sel_a)]
             if mid == 'map_b':
-                return df_p[df_p['樁號'].isin(st.session_state.sel_b)]
+                return df_p[df_p['樁號'].isin(eff_sel_b)]
             return df_p
 
         text_meas = {}
@@ -1546,6 +1600,20 @@ if not df_history_plot.empty or not df_p.empty:
                 'cap': cap_h if mid in MAP_CAPTIONS else 0.0,
             }
 
+        _pile_spacing = _typical_spacing(df_p)
+
+        def zoom_k(mid, box_w, box_h):
+            """局部圖放大後，圓圈和樁號字跟著放大 (最多 2.5 倍)，全區圖維持原大小"""
+            if mid == 'map_main':
+                return 1.0
+            x0, x1, y0, y1, _ = map_limits(map_target(mid), df_p)
+            w_pt = box_w * 24 * fig_scale * 72
+            h_pt = box_h * 16 * fig_scale * 72
+            pt_per_unit = min(w_pt / max(x1 - x0, 1e-9), h_pt / max(y1 - y0, 1e-9))
+            spacing_pt = _pile_spacing * pt_per_unit
+            base_d = max(float(marker_size), 1.0) ** 0.5
+            return float(np.clip(0.55 * spacing_pt / base_d, 1.0, 2.5))
+
         auto_lay = pl.auto_layout({k: (v[1], v[2]) for k, v in text_meas.items()}, map_specs)
         present_ids = list(text_meas.keys()) + map_ids
         manual_lay = st.session_state.pdf_layouts.get(lay_mode)
@@ -1581,14 +1649,12 @@ if not df_history_plot.empty or not df_p.empty:
                 item.update(kind='text', img=text_meas[eid][0], resizable=False)
             else:
                 tdf = map_target(eid)
-                a_ = map_specs[eid]['aspect']
-                pw = 0.4; ph = pw * pl.FIG_ASPECT / a_
-                if ph > 0.8:
-                    ph = 0.8; pw = ph * a_ / pl.FIG_ASPECT
+                pw, ph = round(b['w'], 3), round(b['h'], 3)   # 用實際框的大小畫預覽，圓圈/字的比例才會跟 PDF 一樣
+                kz = zoom_k(eid, pw, ph)
                 sig = hashlib.md5(repr((eid, tdf[['樁號', '狀態', '純順序']].to_csv(index=False), len(boundary_loops),
-                                        fig_scale, marker_size, lbl_fontsize, text_offset, show_seq, today_state_key)).encode()).hexdigest()
+                                        fig_scale, marker_size, lbl_fontsize, text_offset, show_seq, today_state_key, kz)).encode()).hexdigest()
                 img = _map_preview(eid, sig, pw, ph, float(fig_scale), font_name,
-                                   lambda ax, _t=tdf: draw_pdf_axis(ax, _t, df_p, 1.0, show_seq, False))
+                                   lambda ax, _t=tdf, _k=kz: draw_pdf_axis(ax, _t, df_p, _k, show_seq, False))
                 item.update(kind='map', img=img, resizable=True, caption=MAP_CAPTIONS.get(eid, ''))
             editor_items.append(item)
 
@@ -1615,7 +1681,7 @@ if not df_history_plot.empty or not df_p.empty:
                 if b is None:
                     continue
                 ax = fig.add_axes([b['x'], 1 - b['y'] - b['h'], b['w'], b['h']])
-                draw_pdf_axis(ax, map_target(mid), df_p, 1.0, show_seq, use_adjust_text)
+                draw_pdf_axis(ax, map_target(mid), df_p, zoom_k(mid, b['w'], b['h']), show_seq, use_adjust_text)
                 if mid in MAP_CAPTIONS:
                     fig.text(b['x'] + b['w'] / 2, 1 - (b['y'] + b['h'] + 0.004), MAP_CAPTIONS[mid],
                              fontsize=40 * fig_scale, fontweight='bold', ha='center', va='top')
@@ -1644,7 +1710,7 @@ if not df_history_plot.empty or not df_p.empty:
 
         # PDF 只在按下按鈕時才產生 (matplotlib + adjustText 很耗時，不再每次拉滑桿/點地圖就重畫)
         _sig_src = repr((
-            site_id, str(selected_query_date), sorted(st.session_state.sel_a), sorted(st.session_state.sel_b),
+            site_id, str(selected_query_date), sorted(eff_sel_a), sorted(eff_sel_b),
             show_seq, use_adjust_text, st.session_state.pdf_loc_note_right, st.session_state.pdf_loc_note_left,
             st.session_state.pdf_week_est, fig_scale, marker_size, lbl_fontsize, text_offset,
             json.dumps(pdf_layout, sort_keys=True),
@@ -1662,7 +1728,7 @@ if not df_history_plot.empty or not df_p.empty:
         else:
             st.caption("⚠️ 文字防重疊模組 (adjustText) 未安裝成功，目前使用備援手動偏移。請確認 requirements.txt 內有 adjustText 並重新 Reboot App。")
 
-        has_local_download = bool(st.session_state.sel_a) or bool(st.session_state.sel_b)
+        has_local_download = bool(eff_sel_a) or bool(eff_sel_b)
         gen_label = "🖼️ 產生 / 更新 PDF (局部圖)" if has_local_download else "🖼️ 產生 / 更新 PDF (全區圖)"
         if st.button(gen_label, type="primary", key="gen_pdf_btn"):
             with st.spinner("繪製 PDF 中 (樁位多時需要幾秒)..."):
