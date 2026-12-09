@@ -14,6 +14,10 @@ import hashlib
 import xlsxwriter.utility
 import gspread
 from oauth2client.service_account import ServiceAccountCredentials
+try:
+    import pdf_layout as pl   # PDF 智慧排版 + 拖曳編輯器 (同一個資料夾的 pdf_layout.py)
+except Exception:
+    pl = None
 
 try:
     import matplotlib.pyplot as plt
@@ -308,7 +312,7 @@ st.caption(f"📍 目前工地：**{sel_site_name}** (代碼: {site_id})　樁�
 if not demo_mode:
     with st.expander("⚙️ 編輯此工地的 DXF 讀取設定"):
         with st.form(f"edit_site_{site_id}"):
-            e_total = st.number_input("樁位總支數", 1, 5000, TOTAL_PILES)
+            e_total = st.number_input("樁位總支數", 1, 5000, min(max(int(TOTAL_PILES), 1), 5000))
             e_prefix = st.text_input("樁號字首 (留空=自動從樁位資料偵測；目前偵測到的值顯示在下方，只有偵測錯時才手動填覆寫)", value=str(site_row.get('pile_number_prefix', '') or ''))
             st.caption(f"目前實際套用的字首：「{PILE_PREFIX}」" if PILE_PREFIX else "目前實際套用的字首：（無，純數字樁號）")
             e_source = st.selectbox("樁位在DXF裡是用什麼畫的？", list(PILE_SOURCE_LABELS.keys()),
@@ -860,6 +864,11 @@ def infer_pile_prefix(df_b):
 if not PILE_PREFIX:
     PILE_PREFIX = infer_pile_prefix(df_base)
 
+# 工地清單的總支數沒填或填 0 時，改用樁位圖實際解析出的支數 (避免推算登錄的輸入框出錯)
+if TOTAL_PILES <= 0 and df_base is not None and not df_base.empty:
+    TOTAL_PILES = len(df_base)
+TOTAL_PILES = max(int(TOTAL_PILES), 1)
+
 # 因為樁位與邊界現在來自同一份 DXF (同一個座標系統)，不再需要舊版那段
 # 手動校正 P1 vs 中間樁1號 座標偏移的 hack。若你的樁位/邊界仍分屬不同來源檔案
 # 導致座標系統不一致，可在下面自行加回一段座標平移邏輯。
@@ -877,7 +886,8 @@ def load_settings(ss, ws_name, site_row):
         "pos_loc_x": 0.70, "pos_loc_y": 0.95, "pos_loc_x_left": 0.22, "pos_loc_y_left": 0.55,
         "pos_leg_x": 0.00, "pos_leg_y": 0.00,
         "pos_img_a_x": 0.35, "pos_img_a_y": 0.10, "pos_img_a_w": 0.30,
-        "pos_img_b_x": 0.68, "pos_img_b_y": 0.10, "pos_img_b_w": 0.30
+        "pos_img_b_x": 0.68, "pos_img_b_y": 0.10, "pos_img_b_w": 0.30,
+        "layout_auto": 1, "layout_json": ""
     }
     ws = get_ws(ss, ws_name, ['Key', 'Value'])
     if ws is None:
@@ -911,6 +921,17 @@ def save_settings(ss, ws_name, settings_dict):
 if 'ui_settings' not in st.session_state or st.session_state.get('ui_settings_site') != site_id:
     st.session_state.ui_settings = load_settings(ss, SETTINGS_WS_NAME, site_row)
     st.session_state.ui_settings_site = site_id
+    # PDF 排版：手動拖曳過的排版 (依 全區/A/B/AB 四種模式各存一份) + 是否自動排版
+    try:
+        _lj = json.loads(st.session_state.ui_settings.get('layout_json') or '{}')
+        st.session_state.pdf_layouts = _lj if isinstance(_lj, dict) else {}
+    except Exception:
+        st.session_state.pdf_layouts = {}
+    _la = st.session_state.ui_settings.get('layout_auto', 1)
+    try:
+        st.session_state.pdf_auto = bool(int(float(_la))) if str(_la).strip() != '' else True
+    except Exception:
+        st.session_state.pdf_auto = True
 
 s = st.session_state.ui_settings
 
@@ -1286,96 +1307,16 @@ if not df_history_plot.empty or not df_p.empty:
     use_adjust_text = st.sidebar.checkbox("🧲 自動防重疊 (adjustText)", value=True,
                                            help="關掉後改用左側「文字離圓圈距離」等手動設定固定擺放文字位置，adjustText有時候在樁位很密集時反而會讓字疊在一起。")
 
-    st.sidebar.markdown("### 🎛️ PDF 圖表幾何微調")
-    with st.sidebar.form("geom"):
-        fig_scale = st.slider("排樁間距拉開倍率", 1.0, 5.0, s['fig_scale'], 0.1)
-        marker_size = st.slider("圓圈大小", 50, 400, s['marker_size'], 10)
-        lbl_fontsize = st.slider("樁號文字大小", 8, 40, s['lbl_fontsize'], 1)
-        text_offset = st.slider("文字離圓圈距離", 5, 60, s['text_offset'], 1)
-        st.form_submit_button("🔄 套用幾何設定")
+    with st.sidebar.expander("🎛️ 圓圈與文字大小 (進階)", expanded=False):
+        with st.form("geom"):
+            fig_scale = st.slider("排樁間距拉開倍率", 1.0, 5.0, float(s['fig_scale']), 0.1)
+            marker_size = st.slider("圓圈大小", 50, 400, int(s['marker_size']), 10)
+            lbl_fontsize = st.slider("樁號文字大小", 8, 40, int(s['lbl_fontsize']), 1)
+            text_offset = st.slider("文字離圓圈距離", 5, 60, int(s['text_offset']), 1)
+            st.form_submit_button("🔄 套用")
 
-    st.sidebar.markdown("### 📐 PDF 文字與截圖位置微調")
-    with st.sidebar.form("layout"):
-        pos_title_y = st.slider("大標題高度 (Y)", 0.0, 1.0, s['pos_title_y'], 0.01)
-        pos_info_x = st.slider("資訊區左右 (X)", 0.0, 1.0, s['pos_info_x'], 0.01)
-        pos_info_y = st.slider("資訊區高度 (Y)", 0.0, 1.0, s['pos_info_y'], 0.01)
-        pos_loc_x = st.slider("右側標題 (X)", 0.0, 1.0, s['pos_loc_x'], 0.01)
-        pos_loc_y = st.slider("右側標題 (Y)", 0.0, 1.0, s['pos_loc_y'], 0.01)
-        pos_loc_x_left = st.slider("左側標題 (X)", 0.0, 1.0, s['pos_loc_x_left'], 0.01)
-        pos_loc_y_left = st.slider("左側標題 (Y)", 0.0, 1.0, s['pos_loc_y_left'], 0.01)
-        pos_leg_x = st.slider("圖例左右 (X)", -1.0, 1.5, s['pos_leg_x'], 0.01)
-        pos_leg_y = st.slider("圖例高度 (Y)", -1.0, 1.5, s['pos_leg_y'], 0.01)
-
-        st.markdown("#### 局部預覽圖位置微調")
-        pos_img_a_x = st.slider("A機圖 左右 (X)", 0.0, 1.0, s.get('pos_img_a_x', 0.35), 0.01)
-        pos_img_a_y = st.slider("A機圖 高度 (Y)", 0.0, 1.0, s.get('pos_img_a_y', 0.10), 0.01)
-        pos_img_a_w = st.slider("A機圖 寬度 (W)", 0.1, 1.0, s.get('pos_img_a_w', 0.30), 0.01)
-
-        pos_img_b_x = st.slider("B機圖 左右 (X)", 0.0, 1.0, s.get('pos_img_b_x', 0.68), 0.01)
-        pos_img_b_y = st.slider("B機圖 高度 (Y)", 0.0, 1.0, s.get('pos_img_b_y', 0.10), 0.01)
-        pos_img_b_w = st.slider("B機圖 寬度 (W)", 0.1, 1.0, s.get('pos_img_b_w', 0.30), 0.01)
-
-        st.form_submit_button("🔄 套用排版與圖位設定")
-
-    if st.sidebar.button("💾 記憶當前排版與標題 (永久儲存)"):
-        new_s = {
-            "pdf_loc_note_right": st.session_state.pdf_loc_note_right,
-            "pdf_loc_note_left": st.session_state.pdf_loc_note_left,
-            "pdf_week_est": st.session_state.pdf_week_est,
-            "fig_scale": fig_scale, "marker_size": marker_size, "lbl_fontsize": lbl_fontsize, "text_offset": text_offset,
-            "pos_title_y": pos_title_y, "pos_info_x": pos_info_x, "pos_info_y": pos_info_y,
-            "pos_loc_x": pos_loc_x, "pos_loc_y": pos_loc_y, "pos_loc_x_left": pos_loc_x_left, "pos_loc_y_left": pos_loc_y_left,
-            "pos_leg_x": pos_leg_x, "pos_leg_y": pos_leg_y,
-            "pos_img_a_x": pos_img_a_x, "pos_img_a_y": pos_img_a_y, "pos_img_a_w": pos_img_a_w,
-            "pos_img_b_x": pos_img_b_x, "pos_img_b_y": pos_img_b_y, "pos_img_b_w": pos_img_b_w
-        }
-        if demo_mode:
-            st.sidebar.warning("👀 沙盒試用：設定僅變更於當前瀏覽器，未寫入雲端檔案。")
-            s.update(new_s)
-        else:
-            save_settings(ss, SETTINGS_WS_NAME, new_s)
-            st.session_state.ui_settings = new_s
-            st.sidebar.success("✅ 設定已寫入雲端永久記憶")
-
-    def draw_pdf_axis(ax, target_df, global_df, scale_factor=1.0, is_main=False, show_seq=True, use_adjust_text=True):
-        label_texts = []
-        label_points_x = []
-        label_points_y = []
-
-        if target_df.empty and not boundary_loops:
-            ax.axis('off')
-            return
-
-        if not target_df.empty and len(target_df) < len(global_df):
-            x_min, x_max = target_df['X'].min(), target_df['X'].max()
-            y_min, y_max = target_df['Y'].min(), target_df['Y'].max()
-            pad_x = max((x_max - x_min) * 0.2, 500)
-            pad_y = max((y_max - y_min) * 0.2, 500)
-
-            for i, loop_pts in enumerate(boundary_loops):
-                if not loop_pts:
-                    continue
-                xs = [p[0] for p in loop_pts]; ys = [p[1] for p in loop_pts]
-                if (xs[0], ys[0]) != (xs[-1], ys[-1]):
-                    xs.append(xs[0]); ys.append(ys[0])
-                loop_x = np.array(xs); loop_y = np.array(ys)
-                mask = (loop_x >= x_min - pad_x) & (loop_x <= x_max + pad_x) & (loop_y >= y_min - pad_y) & (loop_y <= y_max + pad_y)
-                if mask.any():
-                    lbl = '開挖邊界' if is_main and i == 0 else None
-                    ax.plot(loop_x, loop_y, color='#E0E0E0', linewidth=2, zorder=1, label=lbl)
-
-            ax.set_xlim(x_min - pad_x, x_max + pad_x)
-            ax.set_ylim(y_min - pad_y, y_max + pad_y)
-        else:
-            for i, loop_pts in enumerate(boundary_loops):
-                if not loop_pts:
-                    continue
-                xs = [p[0] for p in loop_pts]; ys = [p[1] for p in loop_pts]
-                if (xs[0], ys[0]) != (xs[-1], ys[-1]):
-                    xs.append(xs[0]); ys.append(ys[0])
-                lbl = '開挖邊界' if is_main and i == 0 else None
-                ax.plot(xs, ys, color='#E0E0E0', linewidth=2, zorder=1, label=lbl)
-
+    # ---------- 共用：狀態顏色、圖面範圍 ----------
+    def state_colors(global_df):
         states = ['未完成', '[已完成]'] + sorted([st_ for st_ in global_df['狀態'].unique() if st_ not in ['未完成', '[已完成]']])
         colors = {'未完成': '#808080', '[已完成]': '#FFB6C1'}
         pal = px.colors.qualitative.Plotly
@@ -1384,45 +1325,91 @@ if not df_history_plot.empty or not df_p.empty:
             if s_glob not in colors:
                 colors[s_glob] = pal[color_idx % len(pal)]
                 color_idx += 1
+        return states, colors
 
+    def _closed_loop(loop_pts):
+        xs = [p[0] for p in loop_pts]; ys = [p[1] for p in loop_pts]
+        if (xs[0], ys[0]) != (xs[-1], ys[-1]):
+            xs.append(xs[0]); ys.append(ys[0])
+        return np.array(xs, dtype=float), np.array(ys, dtype=float)
+
+    def map_limits(target_df, global_df):
+        """回傳 (x0, x1, y0, y1, is_local)。PDF 和拖曳預覽都用同一套範圍，位置才會一致。"""
+        if not target_df.empty and len(target_df) < len(global_df):
+            x_min, x_max = target_df['X'].min(), target_df['X'].max()
+            y_min, y_max = target_df['Y'].min(), target_df['Y'].max()
+            pad_x = max((x_max - x_min) * 0.2, 500)
+            pad_y = max((y_max - y_min) * 0.2, 500)
+            return x_min - pad_x, x_max + pad_x, y_min - pad_y, y_max + pad_y, True
+        xs, ys = [], []
+        if not target_df.empty:
+            xs.append(target_df['X'].to_numpy(dtype=float)); ys.append(target_df['Y'].to_numpy(dtype=float))
+        for loop_pts in boundary_loops:
+            if loop_pts:
+                lx, ly = _closed_loop(loop_pts); xs.append(lx); ys.append(ly)
+        if not xs:
+            return 0.0, 1.0, 0.0, 1.0, False
+        ax_ = np.concatenate(xs); ay_ = np.concatenate(ys)
+        x_min, x_max, y_min, y_max = ax_.min(), ax_.max(), ay_.min(), ay_.max()
+        dx = max(x_max - x_min, 1.0); dy = max(y_max - y_min, 1.0)
+        return x_min - dx * 0.1, x_max + dx * 0.1, y_min - dy * 0.1, y_max + dy * 0.1, False
+
+    def draw_pdf_axis(ax, target_df, global_df, scale_factor=1.0, show_seq=True, use_adjust_text=True):
+        label_texts = []
+        label_points_x = []
+        label_points_y = []
+
+        if target_df.empty and not boundary_loops:
+            ax.axis('off')
+            return
+
+        x0, x1, y0, y1, is_local = map_limits(target_df, global_df)
+        for loop_pts in boundary_loops:
+            if not loop_pts:
+                continue
+            loop_x, loop_y = _closed_loop(loop_pts)
+            if is_local:
+                mask = (loop_x >= x0) & (loop_x <= x1) & (loop_y >= y0) & (loop_y <= y1)
+                if not mask.any():
+                    continue
+            ax.plot(loop_x, loop_y, color='#E0E0E0', linewidth=2, zorder=1)
+
+        states, colors = state_colors(global_df)
         msize = marker_size * scale_factor
         fsize = lbl_fontsize * scale_factor
         offset = text_offset * scale_factor
 
         for state in states:
             sub = target_df[target_df['狀態'] == state]
+            if sub.empty:
+                continue
             c = colors[state]
-
             if state == '未完成':
-                legend_label = "未完成" if is_main else None
-                if not sub.empty:
-                    ax.scatter(sub['X'], sub['Y'], facecolors='none', edgecolors=c, s=msize, lw=1.5, zorder=2, label=legend_label)
-                elif is_main:
-                    ax.scatter([], [], facecolors='none', edgecolors=c, s=msize, lw=1.5, zorder=2, label=legend_label)
+                ax.scatter(sub['X'], sub['Y'], facecolors='none', edgecolors=c, s=msize, lw=1.5, zorder=2)
             else:
-                legend_label = (f"{state} 樁號 ○ 施作順序" if show_seq else f"{state} 樁號") if is_main else None
-                if not sub.empty:
-                    ax.scatter(sub['X'], sub['Y'], color=c, s=msize, zorder=3, label=legend_label)
-                    if state == today_state_key:
-                        for _, row in sub.iterrows():
-                            p = row['樁號']; s_txt = row['純順序']
-                            combo = f"{p}\n{s_txt}" if (show_seq and s_txt) else p
-                            if ADJUSTTEXT_READY and use_adjust_text:
-                                t = ax.text(row['X'], row['Y'], combo, fontsize=fsize,
-                                            fontweight='bold', color='black', ha='center', va='center', zorder=5)
+                ax.scatter(sub['X'], sub['Y'], color=c, s=msize, zorder=3)
+                if state == today_state_key:
+                    for _, row in sub.iterrows():
+                        p = row['樁號']; s_txt = row['純順序']
+                        combo = f"{p}\n{s_txt}" if (show_seq and s_txt) else p
+                        if ADJUSTTEXT_READY and use_adjust_text:
+                            t = ax.text(row['X'], row['Y'], combo, fontsize=fsize,
+                                        fontweight='bold', color='black', ha='center', va='center', zorder=5)
+                        else:
+                            if row['is_horizontal']:
+                                t = ax.text(row['X'], row['Y'] + offset, combo, fontsize=fsize,
+                                            fontweight='bold', color='black', ha='center', va='bottom', zorder=5)
                             else:
-                                is_h = row['is_horizontal']
-                                if is_h:
-                                    t = ax.text(row['X'], row['Y'] + offset, combo, fontsize=fsize,
-                                                fontweight='bold', color='black', ha='center', va='bottom', zorder=5)
-                                else:
-                                    t = ax.text(row['X'] - offset, row['Y'], combo, fontsize=fsize,
-                                                fontweight='bold', color='black', ha='right', va='center', zorder=5)
-                            label_texts.append(t)
-                            label_points_x.append(row['X'])
-                            label_points_y.append(row['Y'])
-                elif is_main:
-                    ax.scatter([], [], color=c, s=msize, zorder=3, label=legend_label)
+                                t = ax.text(row['X'] - offset, row['Y'], combo, fontsize=fsize,
+                                            fontweight='bold', color='black', ha='right', va='center', zorder=5)
+                        label_texts.append(t)
+                        label_points_x.append(row['X'])
+                        label_points_y.append(row['Y'])
+
+        ax.set_xlim(x0, x1)
+        ax.set_ylim(y0, y1)
+        ax.set_aspect('equal', adjustable='datalim')
+        ax.axis('off')
 
         if ADJUSTTEXT_READY and use_adjust_text and label_texts:
             adjust_text(
@@ -1437,11 +1424,7 @@ if not df_history_plot.empty or not df_p.empty:
                 lim=2000,
             )
 
-        ax.margins(0.1)
-        ax.set_aspect('equal', adjustable='datalim')
-        ax.axis('off')
-
-    if MATPLOTLIB_READY:
+    if MATPLOTLIB_READY and pl is not None:
         @st.cache_resource
         def setup_chinese_font():
             import urllib.request
@@ -1458,66 +1441,210 @@ if not df_history_plot.empty or not df_p.empty:
                 return fm.FontProperties(fname=font_path).get_name()
             return None
 
+        font_name = setup_chinese_font()
+
+        # ---------- PDF 文字內容 ----------
+        roc_y = pdf_report_date.year - 1911
+        pdf_title_date = f"{roc_y}/{pdf_report_date.month:02d}/{pdf_report_date.day:02d}"
+        a_pct_str = f" ({(local_a_done/local_a_total)*100:.2f}%)" if local_a_total > 0 else ""
+        b_pct_str = f" ({(local_b_done/local_b_total)*100:.2f}%)" if local_b_total > 0 else ""
+        info_lines = [
+            f"本週預計完成 {st.session_state.pdf_week_est} 支",
+            f"{week_start_str}至{pdf_title_date}",
+            f"本週累積 A機:{this_week_done_a}支 B機:{this_week_done_b}支",
+            f"該日完成 A機:{today_done_auto_a}支 B機:{today_done_auto_b}支",
+            f"選取區 A機:{local_a_done}/{local_a_total}{a_pct_str}",
+            f"    B機:{local_b_done}/{local_b_total}{b_pct_str}",
+            f"總累積完成 {total_done_auto} 支 ({total_done_auto}/{TOTAL_PILES}, {total_perc:.2f}%)",
+            f"各別累積 A機:{cum_done_a}支 B機:{cum_done_b}支"
+        ]
+        _states, _colors = state_colors(df_p)
+        legend_items = []
+        if boundary_loops:
+            legend_items.append(("__boundary__", '#E0E0E0', None))
+        for _st in _states:
+            if _st == '未完成':
+                legend_items.append(("未完成", _colors[_st], True))
+            else:
+                legend_items.append(((f"{_st} 樁號 ○ 施作順序" if show_seq else f"{_st} 樁號"), _colors[_st], False))
+
+        text_specs = {
+            'title': (f"{pdf_title_date} 施作進度回報", 50, True, 1.2),
+            'info': ("\n".join(info_lines), 35, False, 1.6),
+            'legend': legend_items,
+            'note_r': (str(st.session_state.pdf_loc_note_right or ''), 55, True, 1.2),
+            'note_l': (str(st.session_state.pdf_loc_note_left or ''), 55, True, 1.2),
+        }
+        MAP_CAPTIONS = {'map_a': "A機作業區", 'map_b': "B機作業區"}
+
+        @st.cache_data(show_spinner=False, max_entries=64)
+        def _measure_text(elem_id, spec_json, fs, msize, _font):
+            spec = json.loads(spec_json)
+            if elem_id == 'legend':
+                spec = [tuple(x) for x in spec]
+            else:
+                spec = tuple(spec)
+            res = pl.render_text_png(elem_id, spec, fs, msize, _font)
+            if res is None:
+                return None
+            png, w, h = res
+            return pl.b64(png), w, h
+
+        has_a, has_b = bool(st.session_state.sel_a), bool(st.session_state.sel_b)
+        lay_mode = pl.layout_mode(has_a, has_b)
+        map_ids = pl.map_ids_for(has_a, has_b)
+
+        def map_target(mid):
+            if mid == 'map_a':
+                return df_p[df_p['樁號'].isin(st.session_state.sel_a)]
+            if mid == 'map_b':
+                return df_p[df_p['樁號'].isin(st.session_state.sel_b)]
+            return df_p
+
+        text_meas = {}
+        for tid in pl.TEXT_IDS:
+            r = _measure_text(tid, json.dumps(text_specs[tid], ensure_ascii=False), float(fig_scale), int(marker_size), font_name)
+            if r is not None:
+                text_meas[tid] = r
+        cap_meas = _measure_text('title', json.dumps(["A機作業區", 40, True, 1.2], ensure_ascii=False), float(fig_scale), int(marker_size), font_name)
+        cap_h = (cap_meas[2] + 0.01) if cap_meas else 0.04
+
+        def _norm_pts(df_, lim):
+            if df_.empty:
+                return np.zeros((0, 2))
+            x0, x1, y0, y1 = lim
+            return np.column_stack([(df_['X'].to_numpy(float) - x0) / (x1 - x0), (df_['Y'].to_numpy(float) - y0) / (y1 - y0)])
+
+        map_specs = {}
+        for mid in map_ids:
+            tdf = map_target(mid)
+            x0, x1, y0, y1, is_local = map_limits(tdf, df_p)
+            lim = (x0, x1, y0, y1)
+            line_pts = []
+            for loop_pts in boundary_loops:
+                if not loop_pts:
+                    continue
+                lx, ly = _closed_loop(loop_pts)
+                for i in range(len(lx) - 1):  # 邊界線段取樣，讓排版知道線在哪
+                    n = int(max(abs(lx[i+1]-lx[i]) / (x1-x0), abs(ly[i+1]-ly[i]) / (y1-y0)) * 150) + 2
+                    t = np.linspace(0, 1, n)
+                    line_pts.append(np.column_stack([lx[i] + (lx[i+1]-lx[i]) * t, ly[i] + (ly[i+1]-ly[i]) * t]))
+            if line_pts:
+                lp = np.vstack(line_pts)
+                lp = np.column_stack([(lp[:, 0] - x0) / (x1 - x0), (lp[:, 1] - y0) / (y1 - y0)])
+                lp = lp[(lp[:, 0] >= 0) & (lp[:, 0] <= 1) & (lp[:, 1] >= 0) & (lp[:, 1] <= 1)]
+            else:
+                lp = np.zeros((0, 2))
+            map_specs[mid] = {
+                'aspect': (x1 - x0) / (y1 - y0) if (y1 - y0) else 1.5,
+                'pts': _norm_pts(tdf, lim),
+                'hot': _norm_pts(tdf[tdf['狀態'] == today_state_key], lim) if today_state_key else np.zeros((0, 2)),
+                'line': lp,
+                'cap': cap_h if mid in MAP_CAPTIONS else 0.0,
+            }
+
+        auto_lay = pl.auto_layout({k: (v[1], v[2]) for k, v in text_meas.items()}, map_specs)
+        present_ids = list(text_meas.keys()) + map_ids
+        manual_lay = st.session_state.pdf_layouts.get(lay_mode)
+        if st.session_state.pdf_auto or not manual_lay:
+            pdf_layout = {k: auto_lay[k] for k in present_ids if k in auto_lay}
+        else:
+            pdf_layout = pl.merge_layout(manual_lay, auto_lay, present_ids)
+
+        # ---------- 拖曳排版編輯器 ----------
+        st.divider()
+        st.markdown("### 🖱️ PDF 排版 (直接拖曳)")
+        lc1, lc2 = st.columns([1, 3])
+        if lc1.button("✨ 自動排版", key="auto_layout_btn", help="依樁位分布自動找空白處擺放標題、資訊區、圖例"):
+            st.session_state.pdf_auto = True
+            st.session_state.pdf_layouts.pop(lay_mode, None)
+            st.rerun()
+        if st.session_state.pdf_auto or not manual_lay:
+            lc2.caption("🤖 目前：自動排版（資料或選取區變動時會自動重新擺放）。拖曳任何一個框就會切換成手動。")
+        else:
+            lc2.caption("✋ 目前：手動排版。要記住這個排版，請按左側「💾 記憶當前排版與標題」。")
+
+        @st.cache_data(show_spinner=False, max_entries=16)
+        def _map_preview(mid, sig, w, h, fs, _font, _draw):
+            return pl.b64(pl.render_map_png(_draw, w, h, fs, _font))
+
+        editor_items = []
+        for eid in present_ids:
+            b = pdf_layout.get(eid)
+            if b is None:
+                continue
+            item = {'id': eid, 'label': pl.LABELS.get(eid, eid), 'x': b['x'], 'y': b['y'], 'w': b['w'], 'h': b['h']}
+            if eid in text_meas:
+                item.update(kind='text', img=text_meas[eid][0], resizable=False)
+            else:
+                tdf = map_target(eid)
+                a_ = map_specs[eid]['aspect']
+                pw = 0.4; ph = pw * pl.FIG_ASPECT / a_
+                if ph > 0.8:
+                    ph = 0.8; pw = ph * a_ / pl.FIG_ASPECT
+                sig = hashlib.md5(repr((eid, tdf[['樁號', '狀態', '純順序']].to_csv(index=False), len(boundary_loops),
+                                        fig_scale, marker_size, lbl_fontsize, text_offset, show_seq, today_state_key)).encode()).hexdigest()
+                img = _map_preview(eid, sig, pw, ph, float(fig_scale), font_name,
+                                   lambda ax, _t=tdf: draw_pdf_axis(ax, _t, df_p, 1.0, show_seq, False))
+                item.update(kind='map', img=img, resizable=True, caption=MAP_CAPTIONS.get(eid, ''))
+            editor_items.append(item)
+
+        editor_key = f"pdf_layout_editor_{site_id}_{lay_mode}"
+
+        def _on_layout_changed(_key=editor_key, _mode=lay_mode, _base=pdf_layout):
+            val = st.session_state.get(_key)
+            changed = val.get('changed') if hasattr(val, 'get') else getattr(val, 'changed', None)
+            if not changed:
+                return
+            new_lay = {k: dict(v) for k, v in _base.items()}
+            for k, v in changed.items():
+                new_lay[k] = {kk: float(v[kk]) for kk in ('x', 'y', 'w', 'h')}
+            st.session_state.pdf_layouts[_mode] = new_lay
+            st.session_state.pdf_auto = False
+
+        pl.layout_editor(editor_items, key=editor_key, on_change=_on_layout_changed, cap_pt=40)
+
         def create_pdf_figure():
-            font_name = setup_chinese_font()
             if font_name: plt.rcParams['font.family'] = font_name
             fig = plt.figure(figsize=(24 * fig_scale, 16 * fig_scale))
-            has_a, has_b = bool(st.session_state.sel_a), bool(st.session_state.sel_b)
-
-            if not (has_a or has_b):
-                ax = fig.add_axes([0.45, 0.1, 0.5, 0.75])
-                draw_pdf_axis(ax, df_p, df_p, 1.0, True, show_seq, use_adjust_text)
-                ax.legend(loc='lower left', bbox_to_anchor=(pos_leg_x, pos_leg_y), fontsize=28 * fig_scale, markerscale=1.5)
-            else:
-                if has_a and has_b:
-                    ax_a = fig.add_axes([pos_img_a_x, pos_img_a_y, pos_img_a_w, 0.75])
-                    draw_pdf_axis(ax_a, df_p[df_p['樁號'].isin(st.session_state.sel_a)], df_p, 1.0, True, show_seq, use_adjust_text)
-                    ax_a.set_title("A機作業區", fontsize=40*fig_scale, fontweight='bold', y=-0.05)
-                    ax_a.legend(loc='lower left', bbox_to_anchor=(pos_leg_x, pos_leg_y), fontsize=28*fig_scale, markerscale=1.5)
-
-                    ax_b = fig.add_axes([pos_img_b_x, pos_img_b_y, pos_img_b_w, 0.75])
-                    draw_pdf_axis(ax_b, df_p[df_p['樁號'].isin(st.session_state.sel_b)], df_p, 1.0, False, show_seq, use_adjust_text)
-                    ax_b.set_title("B機作業區", fontsize=40*fig_scale, fontweight='bold', y=-0.05)
-                elif has_a:
-                    ax_a = fig.add_axes([pos_img_a_x, pos_img_a_y, pos_img_a_w, 0.75])
-                    draw_pdf_axis(ax_a, df_p[df_p['樁號'].isin(st.session_state.sel_a)], df_p, 1.0, True, show_seq, use_adjust_text)
-                    ax_a.set_title("A機作業區", fontsize=40*fig_scale, fontweight='bold', y=-0.05)
-                    ax_a.legend(loc='lower left', bbox_to_anchor=(pos_leg_x, pos_leg_y), fontsize=28*fig_scale, markerscale=1.5)
-                elif has_b:
-                    ax_b = fig.add_axes([pos_img_b_x, pos_img_b_y, pos_img_b_w, 0.75])
-                    draw_pdf_axis(ax_b, df_p[df_p['樁號'].isin(st.session_state.sel_b)], df_p, 1.0, True, show_seq, use_adjust_text)
-                    ax_b.set_title("B機作業區", fontsize=40*fig_scale, fontweight='bold', y=-0.05)
-                    ax_b.legend(loc='lower left', bbox_to_anchor=(pos_leg_x, pos_leg_y), fontsize=28*fig_scale, markerscale=1.5)
-
-            roc_y = pdf_report_date.year - 1911
-            pdf_title_date = f"{roc_y}/{pdf_report_date.month:02d}/{pdf_report_date.day:02d}"
-
-            a_pct_str = f" ({(local_a_done/local_a_total)*100:.2f}%)" if local_a_total > 0 else ""
-            b_pct_str = f" ({(local_b_done/local_b_total)*100:.2f}%)" if local_b_total > 0 else ""
-
-            info_lines = [
-                f"本週預計完成 {st.session_state.pdf_week_est} 支",
-                f"{week_start_str}至{pdf_title_date}",
-                f"本週累積 A機:{this_week_done_a}支 B機:{this_week_done_b}支",
-                f"該日完成 A機:{today_done_auto_a}支 B機:{today_done_auto_b}支",
-                f"選取區 A機:{local_a_done}/{local_a_total}{a_pct_str}",
-                f"    B機:{local_b_done}/{local_b_total}{b_pct_str}",
-                f"總累積完成 {total_done_auto} 支 ({total_done_auto}/{TOTAL_PILES}, {total_perc:.2f}%)",
-                f"各別累積 A機:{cum_done_a}支 B機:{cum_done_b}支"
-            ]
-            fig.text(0.05, pos_title_y, f"{pdf_title_date} 施作進度回報", fontsize=50 * fig_scale, fontweight='bold')
-            fig.text(pos_info_x, pos_info_y, "\n".join(info_lines), fontsize=35 * fig_scale, linespacing=1.6, va='top')
-            fig.text(pos_loc_x, pos_loc_y, st.session_state.pdf_loc_note_right, fontsize=55 * fig_scale, fontweight='bold', ha='center')
-            fig.text(pos_loc_x_left, pos_loc_y_left, st.session_state.pdf_loc_note_left, fontsize=55 * fig_scale, fontweight='bold', ha='center')
+            for mid in map_ids:
+                b = pdf_layout.get(mid)
+                if b is None:
+                    continue
+                ax = fig.add_axes([b['x'], 1 - b['y'] - b['h'], b['w'], b['h']])
+                draw_pdf_axis(ax, map_target(mid), df_p, 1.0, show_seq, use_adjust_text)
+                if mid in MAP_CAPTIONS:
+                    fig.text(b['x'] + b['w'] / 2, 1 - (b['y'] + b['h'] + 0.004), MAP_CAPTIONS[mid],
+                             fontsize=40 * fig_scale, fontweight='bold', ha='center', va='top')
+            for tid in text_meas:
+                b = pdf_layout.get(tid)
+                if b is not None:
+                    pl.draw_text_element(fig, tid, text_specs[tid], b['x'], b['y'], fig_scale, marker_size)
             return fig
+
+        if st.sidebar.button("💾 記憶當前排版與標題 (永久儲存)"):
+            new_s = {
+                "pdf_loc_note_right": st.session_state.pdf_loc_note_right,
+                "pdf_loc_note_left": st.session_state.pdf_loc_note_left,
+                "pdf_week_est": st.session_state.pdf_week_est,
+                "fig_scale": fig_scale, "marker_size": marker_size, "lbl_fontsize": lbl_fontsize, "text_offset": text_offset,
+                "layout_auto": 1 if st.session_state.pdf_auto else 0,
+                "layout_json": json.dumps(st.session_state.pdf_layouts, ensure_ascii=False),
+            }
+            if demo_mode:
+                st.sidebar.warning("👀 沙盒試用：設定僅變更於當前瀏覽器，未寫入雲端檔案。")
+                s.update(new_s)
+            else:
+                save_settings(ss, SETTINGS_WS_NAME, new_s)
+                st.session_state.ui_settings = {**s, **new_s}
+                st.sidebar.success("✅ 設定已寫入雲端永久記憶")
 
         # PDF 只在按下按鈕時才產生 (matplotlib + adjustText 很耗時，不再每次拉滑桿/點地圖就重畫)
         _sig_src = repr((
             site_id, str(selected_query_date), sorted(st.session_state.sel_a), sorted(st.session_state.sel_b),
             show_seq, use_adjust_text, st.session_state.pdf_loc_note_right, st.session_state.pdf_loc_note_left,
             st.session_state.pdf_week_est, fig_scale, marker_size, lbl_fontsize, text_offset,
-            pos_title_y, pos_info_x, pos_info_y, pos_loc_x, pos_loc_y, pos_loc_x_left, pos_loc_y_left,
-            pos_leg_x, pos_leg_y, pos_img_a_x, pos_img_a_y, pos_img_a_w, pos_img_b_x, pos_img_b_y, pos_img_b_w,
+            json.dumps(pdf_layout, sort_keys=True),
             len(df_history_plot), df_p[['樁號', '狀態', '標籤']].to_csv(index=False) if not df_p.empty else '',
             len(boundary_loops),
         ))
