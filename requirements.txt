@@ -8,3 +8,5 @@ oauth2client
 matplotlib
 adjustText
 ezdxf
+pymupdf
+ifcopenshell

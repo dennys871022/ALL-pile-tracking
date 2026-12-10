@@ -15,6 +15,10 @@ import xlsxwriter.utility
 import gspread
 from oauth2client.service_account import ServiceAccountCredentials
 try:
+    import smart_import as si   # 一鍵匯入：DXF/DWG/PDF/Excel/CSV/IFC 自動判讀
+except Exception:
+    si = None
+try:
     import pdf_layout as pl   # PDF 智慧排版 + 拖曳編輯器 (同一個資料夾的 pdf_layout.py)
 except Exception:
     pl = None
@@ -675,6 +679,108 @@ def load_boundary_from_sheet(_ss, site_id):
             continue
     return loops
 
+@st.cache_data(show_spinner="🔍 判讀檔案中...", max_entries=20)
+def _si_extract(name, data):
+    return si.extract_features(name, data)
+
+def render_smart_import():
+    """一鍵匯入：上傳檔案 → 自動判讀 → 預覽 → (有需要再微調) → 存檔"""
+    if si is None:
+        st.error("找不到 smart_import.py，請確認檔案有上傳到 GitHub。")
+        return
+    st.caption("支援 **DXF、DWG、PDF (CAD 直接輸出的)、Excel / CSV 樁位座標表、IFC**。"
+               "可以一次選多個檔案，例如「座標表 ＋ 有開挖邊界的 DXF」。")
+    files = st.file_uploader("上傳圖檔或樁位座標表", type=si.SUPPORTED_EXT, accept_multiple_files=True, key=f"smart_up_{site_id}")
+    if not files:
+        return
+    feats_list, errors = [], []
+    for f in files:
+        try:
+            feats_list.append(_si_extract(f.name, f.getvalue()))
+        except si.ImportErrorFriendly as e:
+            errors.append(str(e))
+        except Exception as e:
+            errors.append(f"{f.name}：讀取失敗 ({type(e).__name__}: {e})")
+    for e in errors:
+        st.error(e)
+    if not feats_list:
+        return
+
+    k_sym, k_bnd, k_num, k_pre = (f"si_sym_{site_id}", f"si_bnd_{site_id}", f"si_num_{site_id}", f"si_pre_{site_id}")
+    file_sig = "|".join(f"{f.name}:{f.size}" for f in files)
+    if st.session_state.get(f"si_files_{site_id}") != file_sig:   # 換了檔案 → 選項回到自動
+        for k in (k_sym, k_bnd, k_num):
+            st.session_state.pop(k, None)
+        st.session_state[f"si_files_{site_id}"] = file_sig
+
+    sym_choice = st.session_state.get(k_sym)
+    bnd_choice = st.session_state.get(k_bnd)
+    numbering = st.session_state.get(k_num, "auto")
+    prefix = st.session_state.get(k_pre, "P")
+    try:
+        res = si.assemble(feats_list, sym_choice, bnd_choice, numbering, prefix)
+    except Exception as e:
+        st.error(f"判讀失敗：{type(e).__name__}: {e}")
+        return
+    piles, loops = res["piles"], res["loops"]
+
+    c1, c2, c3 = st.columns(3)
+    c1.metric("樁位", f"{len(piles)} 支")
+    c2.metric("開挖邊界", f"{len(loops)} 條")
+    if len(piles):
+        c3.metric("樁號範圍", f"{piles['樁號'].iloc[0]} ~ {piles['樁號'].iloc[-1]}")
+    for w in res["warnings"]:
+        st.warning(w)
+    with st.expander("🔎 判讀過程", expanded=False):
+        for n in res["notes"]:
+            st.caption("• " + n)
+
+    if len(piles):
+        fig_pre = go.Figure()
+        for lp in loops:
+            xs = [p[0] for p in lp] + [lp[0][0]]; ys = [p[1] for p in lp] + [lp[0][1]]
+            fig_pre.add_trace(go.Scatter(x=xs, y=ys, mode="lines", line=dict(color="#BBBBBB", width=2), hoverinfo="skip", showlegend=False))
+        auto_named = piles["樁號"].str.match(r"^U\d+$")
+        fig_pre.add_trace(go.Scatter(
+            x=piles["X"], y=piles["Y"], mode="markers+text" if len(piles) <= 600 else "markers",
+            text=piles["樁號"], textposition="top right", textfont=dict(size=9),
+            marker=dict(size=7, color=np.where(auto_named, "#E4572E", "#1F77B4")),
+            hovertext=piles["樁號"], hoverinfo="text", showlegend=False))
+        fig_pre.update_layout(height=520, margin=dict(l=0, r=0, t=10, b=0), plot_bgcolor="white",
+                              xaxis_visible=False, yaxis=dict(scaleanchor="x", scaleratio=1, visible=False), dragmode="pan")
+        st.plotly_chart(fig_pre, width="stretch", config={"scrollZoom": True}, key=f"si_preview_{site_id}")
+        if auto_named.any():
+            st.caption("🟠 橘色是找不到樁號、系統自動編號的樁。")
+
+    with st.expander("🛠️ 判讀不對？在這裡調整", expanded=bool(res["warnings"])):
+        sc = res["symbol_cands"]
+        if sc:
+            opts = list(range(len(sc)))
+            st.selectbox("哪一種符號是樁？", opts, index=res["symbol_chosen"] or 0, key=k_sym,
+                         format_func=lambda i: f"{sc[i]['desc']}　→ {sc[i]['n']} 個，配到 {sc[i]['matched']} 個樁號")
+        bc = res["boundary_cands"]
+        b_opts = [-1] + list(range(len(bc)))
+        b_idx = b_opts.index(res["boundary_chosen"]) if res["boundary_chosen"] is not None else 0
+        st.selectbox("開挖邊界用哪一組線？", b_opts, index=b_idx, key=k_bnd,
+                     format_func=lambda i: "不畫開挖邊界" if i == -1 else f"{bc[i]['layer']} ({bc[i]['n']} 條線)" + ("　⚠️ 位置跟樁位對不起來" if bc[i].get("offside") else ""))
+        if res["numbering"] is not None:
+            cn1, cn2 = st.columns([2, 1])
+            cn1.radio("自動編號方式", ["auto", "rows", "loop"], horizontal=True, key=k_num,
+                      format_func=lambda m: {"auto": "自動", "rows": "由上而下、由左而右", "loop": "沿外圍順時針"}[m])
+            cn2.text_input("樁號開頭", value=prefix, key=k_pre)
+
+    if len(piles) == 0:
+        st.error("沒有判讀到任何樁位，請在上面的「判讀不對？」換一種符號試試，或改上傳樁位座標表。")
+        return
+
+    # 判讀結果有變就放進暫存，下方會出現「💾 存成永久資料」
+    res_sig = hashlib.md5((file_sig + piles.to_csv(index=False) + json.dumps(loops)).encode("utf-8")).hexdigest()
+    if st.session_state.get(f"si_applied_{site_id}") != res_sig:
+        st.session_state.site_dxf_cache[site_id] = piles
+        st.session_state.site_boundary_cache[site_id] = loops
+        st.session_state[f"si_applied_{site_id}"] = res_sig
+        st.rerun()
+
 df_base_raw = load_piles_from_sheet(ss, site_id)
 boundary_loops = load_boundary_from_sheet(ss, site_id)
 if df_base_raw.empty:
@@ -683,9 +789,12 @@ if df_base_raw.empty:
 
 with st.expander("📐 樁位圖 / 邊界圖 資料來源設定", expanded=df_base_raw.empty):
     st.caption("解析完成後，記得按「💾 存成永久資料」寫入試算表，之後開這個工地就會自動讀取，不用再重傳DXF/CSV。")
-    import_mode = st.radio("匯入方式", ["📄 上傳 DXF (自動讀取)", "📊 上傳舊版 CSV (排樁座標.csv + 中間樁.csv)"], horizontal=True, key=f"import_mode_{site_id}")
+    import_mode = st.radio("匯入方式", ["📥 一鍵匯入 (自動判讀)", "🛠️ 進階：DXF 手動設定", "📊 舊版 CSV (排樁座標.csv + 中間樁.csv)"],
+                           horizontal=True, key=f"import_mode_{site_id}")
 
-    if import_mode.startswith("📄"):
+    if import_mode.startswith("📥"):
+        render_smart_import()
+    elif import_mode.startswith("🛠️"):
         if not EZDXF_READY:
             st.error("尚未安裝 ezdxf 套件，請在 requirements.txt 加入 `ezdxf` 後重新部署。")
         dxf_file = st.file_uploader("上傳工地 DXF 圖檔", type=['dxf'], key=f"dxf_up_{site_id}")
@@ -789,6 +898,8 @@ with st.expander("📐 樁位圖 / 邊界圖 資料來源設定", expanded=df_ba
             with st.spinner("寫入試算表中..."):
                 save_piles_to_sheet(ss, site_id, pending_piles)
                 save_boundary_to_sheet(ss, site_id, pending_loops or [])
+                if int(site_row.get('total_piles') or 0) != len(pending_piles):
+                    update_site_fields(ss, site_id, {'total_piles': len(pending_piles)})   # 總支數跟著新圖更新
                 del st.session_state.site_dxf_cache[site_id]
                 if site_id in st.session_state.site_boundary_cache:
                     del st.session_state.site_boundary_cache[site_id]
