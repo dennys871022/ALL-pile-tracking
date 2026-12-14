@@ -318,16 +318,9 @@ if st.session_state.get('_sel_site') != site_id:
 # 工項頁籤：樁 / 連續壁 (依工地設定的工項顯示)
 # ============================================================
 WORK_TYPES = [w for w in str(site_row.get('work_types', '') or '樁').replace('，', ',').split(',') if w.strip() in WORK_TYPE_OPTIONS] or ['樁']
-if not demo_mode:
-    with st.expander("🧩 這個工地的工項"):
-        _wt = st.multiselect("工項 (勾選的才會出現頁籤)", WORK_TYPE_OPTIONS, default=WORK_TYPES, key=f"wt_{site_id}")
-        if st.button("💾 儲存工項", key=f"wt_save_{site_id}") and _wt:
-            if update_site_fields(ss, site_id, {'work_types': ','.join(_wt)}):
-                st.rerun()
-if len(WORK_TYPES) > 1:
-    work_page = st.segmented_control("工項", ["🔩 樁", "🧱 連續壁"], default="🔩 樁", key=f"work_page_{site_id}") or "🔩 樁"
-else:
-    work_page = "🧱 連續壁" if WORK_TYPES == ['連續壁'] else "🔩 樁"
+# 每個工地都顯示切換鈕；預設頁籤 = 工地設定的第一個工項 (只有連續壁的工地會直接開連續壁)
+_default_page = "🧱 連續壁" if WORK_TYPES[0] == '連續壁' else "🔩 樁"
+work_page = st.segmented_control("工項", ["🔩 樁", "🧱 連續壁"], default=_default_page, key=f"work_page_{site_id}") or _default_page
 
 if work_page == "🧱 連續壁":
     st.caption(f"📍 目前工地：**{sel_site_name}** (代碼: {site_id})　工項：連續壁")
