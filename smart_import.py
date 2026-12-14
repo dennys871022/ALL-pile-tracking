@@ -12,6 +12,7 @@
     result = assemble(feats_list, choices)          # 依自動判斷或使用者指定的選項，組出樁位表與邊界
 """
 import io
+import json
 import os
 import re
 import shutil
@@ -918,3 +919,137 @@ def assemble(feats_list, symbol_choice=None, boundary_choice=None, numbering="au
         "numbering": used_numbering,
         "scale": scale,
     }
+
+
+# ======================================================================
+# 連續壁單元：矩形框 (厚度固定、長度不一) + 單元編號
+# ======================================================================
+PANEL_COLUMNS = ["單元", "X", "Y", "長度", "寬度", "角度", "多邊形", "數字"]
+
+
+def _rect_info(pts):
+    """封閉多段線 → (中心X, 中心Y, 長邊, 短邊, 長邊角度)"""
+    a = np.asarray(pts, float)
+    if len(a) >= 2 and np.allclose(a[0], a[-1]):
+        a = a[:-1]
+    c = a.mean(axis=0)
+    # 用主軸方向估計長邊 (對旋轉的矩形也成立)
+    cov = np.cov((a - c).T) if len(a) >= 3 else np.eye(2)
+    w, v = np.linalg.eigh(cov)
+    ax = v[:, np.argmax(w)]
+    ang = float(np.degrees(np.arctan2(ax[1], ax[0])))
+    # 厚度、長度用面積和周長反推：矩形和 L 形角隅單元都適用
+    #   面積 A = t × (中心線長)，半周長 hp = 中心線長 + t  →  t = (hp − √(hp² − 4A)) / 2
+    x, y = a[:, 0], a[:, 1]
+    A = abs(0.5 * np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y))
+    hp = 0.5 * np.sum(np.hypot(np.diff(np.r_[x, x[0]]), np.diff(np.r_[y, y[0]])))
+    disc = max(hp * hp - 4 * A, 0.0)
+    W = (hp - disc ** 0.5) / 2
+    L = A / W if W > 0 else 0.0
+    # 中心點用面積重心 (L 形的頂點平均會偏)
+    cr = x * np.roll(y, -1) - np.roll(x, -1) * y
+    if abs(cr.sum()) > 1e-9:
+        c = np.array([np.sum((x + np.roll(x, -1)) * cr), np.sum((y + np.roll(y, -1)) * cr)]) / (3 * cr.sum())
+    return float(c[0]), float(c[1]), float(L), float(W), ang
+
+
+def panel_candidates(feats):
+    """把圖面上「厚度一樣、長度不一」的細長封閉框分組，每組都可能是連續壁單元"""
+    groups = {}
+    for p in feats.get("polys", []):
+        if not p.get("closed") or not (4 <= len(p["pts"]) <= 9):
+            continue
+        cx, cy, L, W, ang = _rect_info(p["pts"])
+        if W <= 0 or L / W < 1.1:          # 單元是細長的 (正方形的多半是樁或柱)
+            continue
+        wkey = round(W, -1) if W >= 100 else round(W, 2)
+        groups.setdefault((p["layer"], wkey), []).append({"pts": p["pts"], "X": cx, "Y": cy, "長度": L, "寬度": W, "角度": ang})
+    out = []
+    for (layer, w), lst in groups.items():
+        if len(lst) >= 3:
+            out.append({"key": f"{layer}|{w}", "layer": layer, "width": w, "items": lst,
+                        "desc": f"圖層「{layer}」上厚度 {w} 的長方形框", "n": len(lst)})
+    out.sort(key=lambda c: -c["n"])
+    return out
+
+
+def assemble_panels(feats_list, cand_choice=None):
+    """回傳 dict：panels (DataFrame)、candidates、chosen、notes、warnings"""
+    notes, warnings = [], []
+    rows = []
+    cands_all = []
+    chosen = None
+    for feats in feats_list:
+        notes += feats["notes"]
+        if feats["table"] is not None:
+            # 座標表：可能是中心點，或兩端點 (已在讀表時取中點)
+            t = feats["table"]
+            for _, r in t.iterrows():
+                rows.append({"單元": r["樁號"], "X": r["X"], "Y": r["Y"], "長度": np.nan, "寬度": np.nan, "角度": np.nan, "多邊形": "[]"})
+            continue
+        cands = panel_candidates(feats)
+        if not cands_all:
+            cands_all = cands
+        if cands:
+            i = cand_choice if (cand_choice is not None and 0 <= cand_choice < len(cands)) else 0
+            chosen = i
+            c = cands[i]
+            pts = np.array([[it["X"], it["Y"]] for it in c["items"]])
+            texts = feats["texts"]
+            groups = label_groups(texts)
+            # 挑配對最多的文字群組
+            best = None
+            for g, idx in groups.items():
+                lab = texts.loc[idx, ["X", "Y"]].to_numpy(float)
+                # 單元編號通常寫在框的中間或旁邊；容許距離 = 半個單元長
+                radius = float(np.median([it["長度"] for it in c["items"]])) * 0.75
+                m = _greedy_match(pts, lab, radius)
+                if best is None or len(m) > len(best[1]):
+                    best = (g, m, idx)
+            labels = [""] * len(pts)
+            if best:
+                g, m, idx = best
+                lab_txt = texts.loc[idx, "text"].map(lambda s: _label_key(s)[1]).tolist()
+                for si_, lj in m.items():
+                    labels[si_] = lab_txt[lj]
+                notes.append(f"{feats['name']}：使用「{c['desc']}」共 {c['n']} 個單元，配到 {len(m)} 個編號。")
+            for it, lab in zip(c["items"], labels):
+                rows.append({"單元": lab, "X": it["X"], "Y": it["Y"], "長度": it["長度"], "寬度": it["寬度"], "角度": it["角度"],
+                             "多邊形": json.dumps([[round(x, 3), round(y, 3)] for x, y in it["pts"]])})
+        else:
+            # 沒有框：退回「只用編號文字的位置」
+            groups = label_groups(feats["texts"])
+            if groups:
+                g = max(groups, key=lambda k: (k != "#", len(groups[k])))
+                t = feats["texts"].loc[groups[g]]
+                for _, r in t.iterrows():
+                    rows.append({"單元": _label_key(r["text"])[1], "X": r["X"], "Y": r["Y"], "長度": np.nan, "寬度": np.nan, "角度": np.nan, "多邊形": "[]"})
+                warnings.append(f"{feats['name']}：找不到單元的長方形框，先用編號文字的位置當單元位置 (沒有長度)。")
+    df = pd.DataFrame(rows, columns=["單元", "X", "Y", "長度", "寬度", "角度", "多邊形"])
+    if df.empty:
+        return {"panels": df.assign(數字=[]), "candidates": cands_all, "chosen": chosen, "notes": notes,
+                "warnings": warnings + ["沒有判讀到任何連續壁單元。"]}
+    df["單元"] = df["單元"].fillna("").astype(str).str.upper()
+    blank = df["單元"] == ""
+    if blank.any():
+        if blank.all():
+            df = auto_number(df.rename(columns={"單元": "樁號"}), "rows", "D", 1).rename(columns={"樁號": "單元"})
+            warnings.append("圖面上沒有單元編號，已自動編成 D1、D2…")
+        else:
+            nb = auto_number(df[blank].rename(columns={"單元": "樁號"}), "rows", "U", 1).rename(columns={"樁號": "單元"})
+            df = pd.concat([df[~blank], nb], ignore_index=True)
+            warnings.append(f"有 {int(blank.sum())} 個單元找不到編號，已自動編成 U1、U2…")
+    dup = df[df.duplicated("單元", keep="first")]
+    if len(dup):
+        warnings.append(f"有 {len(dup)} 個單元編號重複 (只保留第一個)：{', '.join(sorted(set(dup['單元']))[:15])}")
+        df = df.drop_duplicates("單元")
+    # 公尺 → 公釐 (跟樁位一致)
+    sp = _nn_spacing(df[["X", "Y"]].to_numpy(float))
+    if 0 < sp < 20:
+        f = 1000.0
+        df["X"] *= f; df["Y"] *= f; df["長度"] *= f; df["寬度"] *= f
+        df["多邊形"] = df["多邊形"].map(lambda s: json.dumps([[x * f, y * f] for x, y in json.loads(s)]))
+        notes.append("座標看起來是公尺，已換算成公釐。")
+    df["數字"] = df["單元"].map(_num_of).astype(int)
+    df = df.sort_values(["數字", "單元"]).reset_index(drop=True)[PANEL_COLUMNS]
+    return {"panels": df, "candidates": cands_all, "chosen": chosen, "notes": notes, "warnings": warnings}

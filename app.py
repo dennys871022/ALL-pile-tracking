@@ -162,13 +162,14 @@ SITE_COLUMNS = [
     'site_id', 'site_name', 'total_piles', 'pile_number_prefix',
     'dxf_pile_source', 'dxf_pile_block', 'dxf_boundary_layer', 'match_radius', 'dxf_label_pattern',
     'pdf_loc_note_right', 'pdf_loc_note_left', 'pdf_week_est',
-    'dxf_drive_file_id'
+    'dxf_drive_file_id', 'work_types', 'dw_stages', 'dw_cure_hours'
 ]
 SITE_DEFAULTS = {
     'total_piles': 262, 'pile_number_prefix': '', 'dxf_pile_source': 'block', 'dxf_pile_block': 'HH3', 'dxf_boundary_layer': '開挖邊界',
     'match_radius': 800, 'dxf_label_pattern': '', 'pdf_loc_note_right': '', 'pdf_loc_note_left': '', 'pdf_week_est': 20,
-    'dxf_drive_file_id': ''
+    'dxf_drive_file_id': '', 'work_types': '樁', 'dw_stages': '', 'dw_cure_hours': 24
 }
+WORK_TYPE_OPTIONS = ['樁', '連續壁']
 PILE_SOURCE_LABELS = {
     'block': '圖塊 (INSERT Block，未分解)',
     'circle': '圓形 (CIRCLE，分解後常見)',
@@ -263,6 +264,7 @@ if sel_site_name == "➕ 新增工地":
     with st.form("new_site"):
         n_id = st.text_input("工地代碼 (英數字，如 CDC / TPE01，用於雲端分頁命名，建立後不可更改)")
         n_name = st.text_input("工地顯示名稱 (如：CDC中間樁與共構樁)")
+        n_types = st.multiselect("這個工地有哪些工項？", WORK_TYPE_OPTIONS, default=['樁'])
         n_total = st.number_input("樁位總支數", 1, 5000, 262)
         n_prefix = st.text_input("樁號字首 (通常留空即可，會自動從解析出的樁號偵測；只有偵測錯誤時才手動指定覆寫)", value="")
         n_source = st.selectbox("樁位在DXF裡是用什麼畫的？", list(PILE_SOURCE_LABELS.keys()), format_func=lambda k: PILE_SOURCE_LABELS[k])
@@ -287,7 +289,8 @@ if sel_site_name == "➕ 新增工地":
                     'site_id': n_id, 'site_name': n_name, 'total_piles': int(n_total), 'pile_number_prefix': n_prefix,
                     'dxf_pile_source': n_source, 'dxf_pile_block': n_block, 'dxf_boundary_layer': n_layer, 'match_radius': int(n_radius),
                     'dxf_label_pattern': n_pattern,
-                    'pdf_loc_note_right': n_right, 'pdf_loc_note_left': n_left, 'pdf_week_est': int(n_week)
+                    'pdf_loc_note_right': n_right, 'pdf_loc_note_left': n_left, 'pdf_week_est': int(n_week),
+                    'work_types': ','.join(n_types or ['樁'])
                 })
                 st.success(f"✅ 工地「{n_name}」已建立，重新整理頁面後即可從下拉選單選取。")
                 st.rerun()
@@ -311,7 +314,29 @@ if st.session_state.get('_sel_site') != site_id:
     st.session_state.pop('xlsx_out', None)
     st.session_state['_sel_site'] = site_id
 
-st.caption(f"📍 目前工地：**{sel_site_name}** (代碼: {site_id})　樁位總支數：{TOTAL_PILES}")
+# ============================================================
+# 工項頁籤：樁 / 連續壁 (依工地設定的工項顯示)
+# ============================================================
+WORK_TYPES = [w for w in str(site_row.get('work_types', '') or '樁').replace('，', ',').split(',') if w.strip() in WORK_TYPE_OPTIONS] or ['樁']
+if not demo_mode:
+    with st.expander("🧩 這個工地的工項"):
+        _wt = st.multiselect("工項 (勾選的才會出現頁籤)", WORK_TYPE_OPTIONS, default=WORK_TYPES, key=f"wt_{site_id}")
+        if st.button("💾 儲存工項", key=f"wt_save_{site_id}") and _wt:
+            if update_site_fields(ss, site_id, {'work_types': ','.join(_wt)}):
+                st.rerun()
+if len(WORK_TYPES) > 1:
+    work_page = st.segmented_control("工項", ["🔩 樁", "🧱 連續壁"], default="🔩 樁", key=f"work_page_{site_id}") or "🔩 樁"
+else:
+    work_page = "🧱 連續壁" if WORK_TYPES == ['連續壁'] else "🔩 樁"
+
+if work_page == "🧱 連續壁":
+    st.caption(f"📍 目前工地：**{sel_site_name}** (代碼: {site_id})　工項：連續壁")
+    import wall_page
+    wall_page.render({'ss': ss, 'site_id': site_id, 'site_row': site_row, 'demo_mode': demo_mode,
+                      'get_ws': get_ws, 'update_site_fields': update_site_fields, 'si': si})
+    st.stop()
+
+st.caption(f"📍 目前工地：**{sel_site_name}** (代碼: {site_id})　樁位總支數：{TOTAL_PILES if TOTAL_PILES > 0 else '依樁位圖自動計算'}")
 
 if not demo_mode:
     with st.expander("⚙️ 編輯此工地的 DXF 讀取設定"):
