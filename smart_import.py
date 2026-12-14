@@ -335,12 +335,69 @@ def _load_dxf(data):
             pass
 
 
+LABEL_TAGS = ["編號", "樁號", "單元", "名稱", "NO", "NUM", "ID", "NAME", "TAG", "LABEL", "PILE", "PANEL"]
+SEQ_TAGS = ["順序", "次序", "施工順序", "SEQ", "ORDER", "STEP"]
+
+
+def _pick_attribs(attribs):
+    """圖塊屬性裡挑出「編號」和「施工順序」。
+    屬性名稱 (tag) 有 編號/NO 的優先當編號；有 順序/SEQ 的當施工順序，避免把順序誤當編號。"""
+    items = []
+    for a in attribs:
+        try:
+            items.append((str(a.dxf.tag).upper(), _clean_text(a.dxf.text).strip()))
+        except Exception:
+            continue
+    seq = None
+    for tag, txt in items:
+        if any(k in tag for k in SEQ_TAGS):
+            m = re.search(r"\d+", txt)
+            if m:
+                seq = int(m.group(0))
+                break
+    lab = None
+    for tag, txt in items:
+        if any(k in tag for k in LABEL_TAGS) and not any(k in tag for k in SEQ_TAGS):
+            k = _label_key(txt)
+            if k:
+                lab = k[1]
+                break
+    if lab is None:
+        for tag, txt in items:
+            if any(k in tag for k in SEQ_TAGS):
+                continue
+            k = _label_key(txt)
+            if k:
+                lab = k[1]
+                break
+    return lab, seq
+
+
 def _dxf_features(name, data):
     feats = _empty_feats("dxf", name)
     doc = _load_dxf(data)
     msp = doc.modelspace()
 
     texts, inserts, circles, points, polys = [], {}, {}, {}, []
+    size_memo = {}
+
+    def block_size(name, depth=0):
+        """圖塊裡 (含巢狀圖塊) 一共有幾個圖元，用來判斷是不是「整張圖被包成圖塊」"""
+        if name in size_memo:
+            return size_memo[name]
+        size_memo[name] = 0
+        try:
+            blk = doc.blocks.get(name)
+        except Exception:
+            blk = None
+        if blk is None:
+            return 0
+        n = len(blk)
+        if depth < 6:
+            for sub in blk.query("INSERT"):
+                n += block_size(sub.dxf.name, depth + 1)
+        size_memo[name] = n
+        return n
 
     def walk(entities, depth):
         for e in entities:
@@ -354,25 +411,15 @@ def _dxf_features(name, data):
                             texts.append((ins.x, ins.y, line.strip()))
                 elif t == "INSERT":
                     bname = e.dxf.name
-                    try:
-                        blk = doc.blocks.get(bname)
-                        n_inside = len(blk) if blk is not None else 0
-                    except Exception:
-                        n_inside = 0
-                    # 整張圖被包成一個大圖塊 (或外部參考)：拆開往裡面找
-                    if n_inside > 60 and depth < 2:
+                    # 整張圖被包成圖塊 (可能包好幾層，或外部參考)：拆開往裡面找
+                    if block_size(bname) > 60 and depth < 5:
                         walk(e.virtual_entities(), depth + 1)
                         continue
                     if bname.startswith("*"):  # 匿名圖塊 (標註、填充) 不是樁
                         continue
                     ins = e.dxf.insert
-                    lab = None
-                    for a in getattr(e, "attribs", []) or []:
-                        k = _label_key(_clean_text(a.dxf.text))
-                        if k:
-                            lab = k[1]
-                            break
-                    inserts.setdefault(bname, []).append((ins.x, ins.y, lab))
+                    lab, seq = _pick_attribs(getattr(e, "attribs", []) or [])
+                    inserts.setdefault(bname, []).append((ins.x, ins.y, lab, seq))
                 elif t == "CIRCLE":
                     c = e.dxf.center
                     key = (e.dxf.layer, round(float(e.dxf.radius), 1))
@@ -396,11 +443,13 @@ def _dxf_features(name, data):
     feats["texts"] = pd.DataFrame(texts, columns=["X", "Y", "text"])
     for bname, lst in inserts.items():
         if len(lst) >= 3:
-            arr = np.array([(x, y) for x, y, _ in lst], dtype=float)
-            labs = [l for _, _, l in lst]
+            arr = np.array([(x, y) for x, y, _, _ in lst], dtype=float)
+            labs = [l for _, _, l, _ in lst]
+            seqs = [q for _, _, _, q in lst]
             feats["symbols"][f"圖塊:{bname}"] = {
                 "desc": f"圖塊「{bname}」", "pts": arr,
                 "labels": labs if sum(1 for l in labs if l) >= 0.5 * len(labs) else None,
+                "seqs": seqs if sum(1 for q in seqs if q is not None) >= 0.5 * len(seqs) else None,
             }
     for (layer, r), lst in circles.items():
         if len(lst) >= 3:
@@ -924,7 +973,7 @@ def assemble(feats_list, symbol_choice=None, boundary_choice=None, numbering="au
 # ======================================================================
 # 連續壁單元：矩形框 (厚度固定、長度不一) + 單元編號
 # ======================================================================
-PANEL_COLUMNS = ["單元", "X", "Y", "長度", "寬度", "角度", "多邊形", "數字"]
+PANEL_COLUMNS = ["單元", "X", "Y", "長度", "寬度", "角度", "多邊形", "預定順序", "數字"]
 
 
 def _rect_info(pts):
@@ -985,47 +1034,69 @@ def assemble_panels(feats_list, cand_choice=None):
             # 座標表：可能是中心點，或兩端點 (已在讀表時取中點)
             t = feats["table"]
             for _, r in t.iterrows():
-                rows.append({"單元": r["樁號"], "X": r["X"], "Y": r["Y"], "長度": np.nan, "寬度": np.nan, "角度": np.nan, "多邊形": "[]"})
+                rows.append({"單元": r["樁號"], "X": r["X"], "Y": r["Y"], "長度": np.nan, "寬度": np.nan, "角度": np.nan, "多邊形": "[]", "預定順序": np.nan})
             continue
-        cands = panel_candidates(feats)
+        texts = feats["texts"]
+        groups = label_groups(texts)
+        cands = []
+        # (1) 長方形框 (+ 旁邊的編號文字)
+        for c in panel_candidates(feats):
+            pts = np.array([[it["X"], it["Y"]] for it in c["items"]])
+            best = None
+            for g, idx in groups.items():
+                lab = texts.loc[idx, ["X", "Y"]].to_numpy(float)
+                radius = float(np.median([it["長度"] for it in c["items"]])) * 0.75
+                m = _greedy_match(pts, lab, radius)
+                if best is None or len(m) > len(best[1]):
+                    best = (g, m, idx)
+            n_lab = len(best[1]) if best else 0
+            cands.append(dict(c, kind="rect", match=best, n_lab=n_lab, score=n_lab + 0.3 * c["n"],
+                              desc=f"{c['desc']}，配到 {n_lab} 個編號"))
+        # (2) 帶「編號」屬性的圖塊 (例如 NO 圖塊：編號＋順序)，當成單元位置
+        for skey, sym in feats["symbols"].items():
+            if sym.get("labels"):
+                n_lab = sum(1 for l in sym["labels"] if l)
+                cands.append({"kind": "attr", "key": skey, "sym": sym, "n": len(sym["pts"]), "n_lab": n_lab, "score": n_lab * 1.01,
+                              "desc": f"{sym['desc']} (屬性內含單元編號{'與施工順序' if sym.get('seqs') else ''})，{n_lab} 個"})
+        cands.sort(key=lambda c: -c["score"])
         if not cands_all:
             cands_all = cands
         if cands:
             i = cand_choice if (cand_choice is not None and 0 <= cand_choice < len(cands)) else 0
             chosen = i
             c = cands[i]
-            pts = np.array([[it["X"], it["Y"]] for it in c["items"]])
-            texts = feats["texts"]
-            groups = label_groups(texts)
-            # 挑配對最多的文字群組
-            best = None
-            for g, idx in groups.items():
-                lab = texts.loc[idx, ["X", "Y"]].to_numpy(float)
-                # 單元編號通常寫在框的中間或旁邊；容許距離 = 半個單元長
-                radius = float(np.median([it["長度"] for it in c["items"]])) * 0.75
-                m = _greedy_match(pts, lab, radius)
-                if best is None or len(m) > len(best[1]):
-                    best = (g, m, idx)
-            labels = [""] * len(pts)
-            if best:
-                g, m, idx = best
-                lab_txt = texts.loc[idx, "text"].map(lambda s: _label_key(s)[1]).tolist()
-                for si_, lj in m.items():
-                    labels[si_] = lab_txt[lj]
-                notes.append(f"{feats['name']}：使用「{c['desc']}」共 {c['n']} 個單元，配到 {len(m)} 個編號。")
-            for it, lab in zip(c["items"], labels):
-                rows.append({"單元": lab, "X": it["X"], "Y": it["Y"], "長度": it["長度"], "寬度": it["寬度"], "角度": it["角度"],
-                             "多邊形": json.dumps([[round(x, 3), round(y, 3)] for x, y in it["pts"]])})
+            if c["kind"] == "attr":
+                sym = c["sym"]
+                seqs = sym.get("seqs") or [None] * len(sym["pts"])
+                for (x, y), lab, q in zip(sym["pts"], sym["labels"], seqs):
+                    rows.append({"單元": lab or "", "X": x, "Y": y, "長度": np.nan, "寬度": np.nan, "角度": np.nan,
+                                 "多邊形": "[]", "預定順序": q if q is not None else np.nan})
+                notes.append(f"{feats['name']}：使用「{c['desc']}」。")
+                if sym.get("seqs"):
+                    notes.append("圖塊裡有「順序」屬性，已存成每個單元的預定施工順序。")
+                warnings.append("這張圖的單元是用編號標記表示，沒有畫出每個單元的範圍，所以單元會畫成方塊、沒有長度。"
+                                "相鄰單元依編號順序和標記位置自動判斷。")
+            else:
+                g, m, idx = c["match"] if c["match"] else (None, {}, [])
+                labels = [""] * len(c["items"])
+                if m:
+                    lab_txt = texts.loc[idx, "text"].map(lambda s_: _label_key(s_)[1]).tolist()
+                    for si_, lj in m.items():
+                        labels[si_] = lab_txt[lj]
+                notes.append(f"{feats['name']}：使用「{c['desc']}」。")
+                for it, lab in zip(c["items"], labels):
+                    rows.append({"單元": lab, "X": it["X"], "Y": it["Y"], "長度": it["長度"], "寬度": it["寬度"], "角度": it["角度"],
+                                 "多邊形": json.dumps([[round(x, 3), round(y, 3)] for x, y in it["pts"]]), "預定順序": np.nan})
         else:
             # 沒有框：退回「只用編號文字的位置」
-            groups = label_groups(feats["texts"])
             if groups:
                 g = max(groups, key=lambda k: (k != "#", len(groups[k])))
-                t = feats["texts"].loc[groups[g]]
+                t = texts.loc[groups[g]]
                 for _, r in t.iterrows():
-                    rows.append({"單元": _label_key(r["text"])[1], "X": r["X"], "Y": r["Y"], "長度": np.nan, "寬度": np.nan, "角度": np.nan, "多邊形": "[]"})
+                    rows.append({"單元": _label_key(r["text"])[1], "X": r["X"], "Y": r["Y"], "長度": np.nan, "寬度": np.nan, "角度": np.nan,
+                                 "多邊形": "[]", "預定順序": np.nan})
                 warnings.append(f"{feats['name']}：找不到單元的長方形框，先用編號文字的位置當單元位置 (沒有長度)。")
-    df = pd.DataFrame(rows, columns=["單元", "X", "Y", "長度", "寬度", "角度", "多邊形"])
+    df = pd.DataFrame(rows, columns=["單元", "X", "Y", "長度", "寬度", "角度", "多邊形", "預定順序"])
     if df.empty:
         return {"panels": df.assign(數字=[]), "candidates": cands_all, "chosen": chosen, "notes": notes,
                 "warnings": warnings + ["沒有判讀到任何連續壁單元。"]}

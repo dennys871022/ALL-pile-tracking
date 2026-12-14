@@ -27,7 +27,7 @@ except Exception:  # pragma: no cover
 
 DEFAULT_STAGES = ["挖掘", "超音波", "清槽換漿", "吊放鋼筋籠", "澆置混凝土"]
 DEFAULT_CURE_HOURS = 24
-PANEL_COLUMNS = ["單元", "X", "Y", "長度", "寬度", "角度", "多邊形", "數字"]
+PANEL_COLUMNS = ["單元", "X", "Y", "長度", "寬度", "角度", "多邊形", "預定順序", "數字"]
 REC_COLUMNS = ["單元", "工序", "開始時間", "完成時間", "機具班組", "深度", "計畫量", "實際量", "備註"]
 TIME_FMT = "%Y-%m-%d %H:%M"
 STAGE_COLORS = ["#F4A261", "#E9C46A", "#8AB17D", "#2A9D8F", "#264653", "#6D597A", "#B56576"]
@@ -71,7 +71,7 @@ def load_panels(_ss, _get_ws, site_id):
     if df.empty:
         return pd.DataFrame(columns=PANEL_COLUMNS)
     df["單元"] = df["單元"].astype(str).str.upper().str.strip()
-    for c in ["X", "Y", "長度", "寬度", "角度", "數字"]:
+    for c in ["X", "Y", "長度", "寬度", "角度", "預定順序", "數字"]:
         df[c] = pd.to_numeric(df[c], errors="coerce")
     df["多邊形"] = df["多邊形"].astype(str).replace({"": "[]", "nan": "[]"})
     return df[PANEL_COLUMNS]
@@ -175,15 +175,57 @@ def compute_neighbors(panels_csv):
                     continue
                 if _poly_dist(polys[i], polys[j]) <= tol:
                     nb[names[i]].add(names[j]); nb[names[j]].add(names[i])
-    else:
-        if len(xy) >= 2:
-            d = np.hypot(xy[:, None, 0] - xy[None, :, 0], xy[:, None, 1] - xy[None, :, 1])
-            np.fill_diagonal(d, np.inf)
-            med = np.median(d.min(axis=1))
-            for i in range(len(names)):
+    elif len(xy) >= 2:
+        # 沒有單元範圍 (只有編號標記)：編號通常沿著牆連續編，
+        # 1) 同一組字首的相鄰編號互為鄰居 (距離太遠的不算，例如兩道不同的隔牆)
+        # 2) 同一組頭尾夠近 → 外牆繞一圈接起來
+        # 3) 一組的兩端 (例如內隔牆) 接到最近的別組單元 (T 形交接)
+        # 4) 還是孤單的單元 → 最近的兩個
+        import re as _re
+        d = np.hypot(xy[:, None, 0] - xy[None, :, 0], xy[:, None, 1] - xy[None, :, 1])
+        np.fill_diagonal(d, np.inf)
+        idx = {n: i for i, n in enumerate(names)}
+
+        def split(n):
+            m = _re.match(r"^(.*?)(\d+)([A-Z]?)$", str(n))
+            return (m.group(1), int(m.group(2))) if m else (str(n), None)
+        chains = {}
+        for n in names:
+            pre, num = split(n)
+            if num is not None:
+                chains.setdefault(pre, []).append((num, n))
+        cons = []
+        for pre, lst in chains.items():
+            lst.sort()
+            cons += [d[idx[a], idx[b]] for (_, a), (_, b) in zip(lst[:-1], lst[1:])]
+        med = float(np.median(cons)) if cons else float(np.median(d.min(axis=1)))
+        cap = 2.2 * med
+
+        def link(a, b):
+            if a != b:
+                nb[a].add(b); nb[b].add(a)
+        for pre, lst in chains.items():
+            for (_, a), (_, b) in zip(lst[:-1], lst[1:]):
+                if d[idx[a], idx[b]] <= cap:
+                    link(a, b)
+            if len(lst) >= 3 and d[idx[lst[0][1]], idx[lst[-1][1]]] <= cap:
+                link(lst[0][1], lst[-1][1])
+        for pre, lst in chains.items():
+            others = [i for n_, i in idx.items() if split(n_)[0] != pre]
+            if not others:
+                continue
+            for _, n in lst:
+                if len(nb[n]) <= 1:
+                    i = idx[n]
+                    j = others[int(np.argmin(d[i, others]))]
+                    if d[i, j] <= cap:
+                        link(n, names[j])
+        for n in names:
+            if not nb[n]:
+                i = idx[n]
                 for j in np.argsort(d[i])[:2]:
-                    if d[i, j] <= 1.6 * med:
-                        nb[names[i]].add(names[j]); nb[names[j]].add(names[i])
+                    if d[i, j] <= cap:
+                        link(n, names[j])
     return {k: sorted(v) for k, v in nb.items()}
 
 
@@ -252,6 +294,14 @@ def wall_figure(panels, info, stages, height=620, highlight_ready=True):
     for i, s in enumerate(stages):
         color_of[s] = STAGE_COLORS[i % len(STAGE_COLORS)]
     shown = set()
+    xy = {r["單元"]: (r["X"], r["Y"]) for _, r in panels.iterrows()}
+    lx, ly = [], []
+    for a, d in info.items():
+        for n in d.get("neighbors", []):
+            if a < n and a in xy and n in xy and _poly(panels[panels["單元"] == a].iloc[0]) is None:
+                lx += [xy[a][0], xy[n][0], None]; ly += [xy[a][1], xy[n][1], None]
+    if lx:
+        fig.add_trace(go.Scatter(x=lx, y=ly, mode="lines", line=dict(color="#E3E3E3", width=10), hoverinfo="skip", showlegend=False))
     for _, r in panels.iterrows():
         d = info.get(r["單元"], {})
         cur = d.get("current", "未開始")
@@ -268,7 +318,7 @@ def wall_figure(panels, info, stages, height=620, highlight_ready=True):
                                      name=legend, legendgroup=legend, showlegend=legend not in shown,
                                      hoverinfo="text", hovertext=hover))
         else:
-            fig.add_trace(go.Scatter(x=[r["X"]], y=[r["Y"]], mode="markers", marker=dict(size=14, color=col, symbol="square",
+            fig.add_trace(go.Scatter(x=[r["X"]], y=[r["Y"]], mode="markers", marker=dict(size=24, color=col, symbol="square",
                                      line=dict(color="#1B9E3E" if d.get("ready") else "#555", width=3 if d.get("ready") else 1)),
                                      name=legend, legendgroup=legend, showlegend=legend not in shown, hoverinfo="text", hovertext=hover))
         shown.add(legend)
@@ -337,6 +387,15 @@ def build_wall_pdf(panels, info, stages, title, info_lines, font_name=None):
     fig = plt.figure(figsize=(24, 16))
     b = layout["map_main"]
     ax = fig.add_axes([b["x"], 1 - b["y"] - b["h"], b["w"], b["h"]])
+    # 只有編號標記 (沒有單元範圍) 時：方塊大小依單元間距放大，並用灰線連出牆的走向
+    xy = {r["單元"]: (r["X"], r["Y"]) for _, r in panels.iterrows()}
+    pt_per_unit = min(b["w"] * 24 * 72 / (x1 - x0), b["h"] * 16 * 72 / (y1 - y0))
+    gaps = [np.hypot(xy[a][0] - xy[n][0], xy[a][1] - xy[n][1]) for a, d in info.items() for n in d.get("neighbors", []) if a in xy and n in xy]
+    side_pt = float(np.clip(0.62 * (np.median(gaps) if gaps else (x1 - x0) / 30) * pt_per_unit, 10, 60))
+    for a, d in info.items():
+        for n in d.get("neighbors", []):
+            if a < n and a in xy and n in xy:
+                ax.plot([xy[a][0], xy[n][0]], [xy[a][1], xy[n][1]], color="#E3E3E3", lw=side_pt * 0.45, solid_capstyle="round", zorder=0)
     for _, r in panels.iterrows():
         d = info.get(r["單元"], {})
         col = color_of.get(d.get("current", "未開始"), NOT_STARTED_COLOR)
@@ -346,10 +405,15 @@ def build_wall_pdf(panels, info, stages, title, info_lines, font_name=None):
             ax.add_patch(MplPolygon(p, closed=True, facecolor=col, edgecolor="#1B9E3E" if ready else "#444",
                                     lw=2.5 if ready else 0.6, ls="--" if ready else "-"))
         else:
-            ax.scatter([r["X"]], [r["Y"]], s=160, marker="s", color=col, edgecolors="#1B9E3E" if ready else "#444", linewidths=2 if ready else 0.6)
-    fs = 9 if len(panels) > 120 else 12
+            ax.scatter([r["X"]], [r["Y"]], s=side_pt ** 2, marker="s", color=col, edgecolors="#1B9E3E" if ready else "#444",
+                       linewidths=3 if ready else 0.8, zorder=2)
+    has_poly = any(p is not None for p in (_poly(r) for _, r in panels.iterrows()))
+    fs = (9 if len(panels) > 120 else 12) if has_poly else float(np.clip(side_pt * 0.42, 7, 22))
     for _, r in panels.iterrows():
-        ax.text(r["X"], r["Y"], r["單元"], ha="center", va="center", fontsize=fs, fontweight="bold")
+        d = info.get(r["單元"], {})
+        dark = d.get("current") in stages[-2:]
+        ax.text(r["X"], r["Y"], r["單元"], ha="center", va="center", fontsize=fs, fontweight="bold",
+                color="white" if dark else "#111", zorder=3)
     ax.set_xlim(x0, x1); ax.set_ylim(y0, y1); ax.set_aspect("equal", adjustable="datalim"); ax.axis("off")
     for k in ("title", "info"):
         if k in layout:
@@ -483,6 +547,18 @@ def render(ctx):
     st.plotly_chart(wall_figure(panels, info, stages), width="stretch", config={"scrollZoom": True}, key=f"dw_map_{site_id}")
     st.caption("顏色＝已完成到哪道工序；綠色虛線框＝現在可以開挖的單元。")
 
+    # ---------- 依預定順序建議 ----------
+    seq = pd.to_numeric(panels.get("預定順序"), errors="coerce") if "預定順序" in panels.columns else pd.Series(dtype=float)
+    if seq.notna().any():
+        seq_of = dict(zip(panels["單元"], seq))
+        ready_by_plan = sorted([n for n in ready if pd.notna(seq_of.get(n))], key=lambda n: seq_of[n])
+        not_started = [n for n in panels["單元"] if not info[n]["started"] and pd.notna(seq_of.get(n))]
+        next_plan = sorted(not_started, key=lambda n: seq_of[n])[:5]
+        msg = "📌 **依圖面預定順序**，接下來輪到：" + "、".join(f"{n}(第{int(seq_of[n])})" for n in next_plan) if next_plan else "📌 預定順序的單元都已開始施作"
+        if ready_by_plan:
+            msg += "　｜　現在可開挖、順序最前面的是：**" + "、".join(ready_by_plan[:3]) + "**"
+        st.info(msg)
+
     # ---------- 登錄 ----------
     st.markdown("### ✍️ 登錄工序")
     names = panels["單元"].tolist()
@@ -561,7 +637,7 @@ def render(ctx):
     # ---------- 看板 ----------
     st.markdown("### 📋 單元看板")
     board = pd.DataFrame([{
-        "單元": n, "長度(m)": round(lens[panels["單元"] == n].iloc[0] / 1000, 2) if has_len and pd.notna(lens[panels["單元"] == n].iloc[0]) else None,
+        "單元": n, "預定順序": (int(panels.loc[panels["單元"] == n, "預定順序"].iloc[0]) if "預定順序" in panels.columns and pd.notna(panels.loc[panels["單元"] == n, "預定順序"].iloc[0]) else None), "長度(m)": round(lens[panels["單元"] == n].iloc[0] / 1000, 2) if has_len and pd.notna(lens[panels["單元"] == n].iloc[0]) else None,
         "進度": info[n]["done_n"] / len(stages), "目前完成": info[n]["current"], "下一步": info[n]["next"] or "—",
         "最後時間": info[n]["last_time"].strftime(TIME_FMT) if pd.notna(info[n]["last_time"]) else "",
         "狀態": info[n]["state"], "相鄰": "、".join(info[n].get("neighbors", [])),
