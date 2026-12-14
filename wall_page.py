@@ -282,6 +282,33 @@ def panel_status(panels, recs, stages, cure_hours, now):
         d["neighbors"] = nb.get(name, [])
     for name, d in info.items():
         d.setdefault("neighbors", nb.get(name, []))
+    # 公 / 母單元：依圖面預定順序判斷 (比兩側鄰居都早做 = 公單元/先行；都晚做 = 母單元/後行)
+    seq = dict(zip(panels["單元"], pd.to_numeric(panels["預定順序"], errors="coerce"))) if "預定順序" in panels.columns else {}
+    for name, d in info.items():
+        q = seq.get(name)
+        ns = [seq.get(n) for n in d["neighbors"]]
+        if q is None or pd.isna(q) or not ns or any(x is None or pd.isna(x) for x in ns):
+            d["kind"] = ""
+        elif all(q < x for x in ns):
+            d["kind"] = "公"
+        elif all(q > x for x in ns):
+            d["kind"] = "母"
+        else:
+            d["kind"] = "接續"
+    # 母單元 (後行)：兩側都要澆置完、養護時間到，才算可開挖
+    for name, d in info.items():
+        if d["kind"] != "母" or d["started"]:
+            continue
+        waiting = []
+        for n in d["neighbors"]:
+            o = info.get(n, {})
+            if not o.get("complete"):
+                waiting.append(n)
+            elif pd.notna(o.get("cast_time")) and (now - o["cast_time"]).total_seconds() / 3600 < cure_hours:
+                waiting.append(f"{n}養護中")
+        if waiting:
+            d["ready"] = False
+            d["state"] = "⏳ 母單元，等兩側先完成：" + "、".join(waiting)
     return info
 
 
@@ -307,7 +334,8 @@ def wall_figure(panels, info, stages, height=620, highlight_ready=True):
         cur = d.get("current", "未開始")
         col = color_of.get(cur, NOT_STARTED_COLOR)
         p = _poly(r)
-        hover = f"<b>{r['單元']}</b><br>{d.get('state', '')}"
+        kind = d.get("kind", "")
+        hover = f"<b>{r['單元']}</b>" + (f" ({kind}單元)" if kind else "") + f"<br>{d.get('state', '')}"
         if _f(r["長度"]):
             hover += f"<br>長 {r['長度'] / 1000:.2f} m"
         legend = "未開始" if cur == "未開始" else f"已完成到：{cur}"
@@ -318,7 +346,7 @@ def wall_figure(panels, info, stages, height=620, highlight_ready=True):
                                      name=legend, legendgroup=legend, showlegend=legend not in shown,
                                      hoverinfo="text", hovertext=hover))
         else:
-            fig.add_trace(go.Scatter(x=[r["X"]], y=[r["Y"]], mode="markers", marker=dict(size=24, color=col, symbol="square",
+            fig.add_trace(go.Scatter(x=[r["X"]], y=[r["Y"]], mode="markers", marker=dict(size=24, color=col, symbol="square-x" if d.get("kind") == "公" else "square",
                                      line=dict(color="#1B9E3E" if d.get("ready") else "#555", width=3 if d.get("ready") else 1)),
                                      name=legend, legendgroup=legend, showlegend=legend not in shown, hoverinfo="text", hovertext=hover))
         shown.add(legend)
@@ -367,6 +395,9 @@ def build_wall_pdf(panels, info, stages, title, info_lines, font_name=None):
         color_of[s] = STAGE_COLORS[i % len(STAGE_COLORS)]
 
     legend_items = [("未開始", NOT_STARTED_COLOR, False)] + [(f"已完成到：{s}", color_of[s], False) for s in stages] + [("可開挖", "#1B9E3E", True)]
+    has_kind = any(d.get("kind") == "公" for d in info.values())
+    if has_kind:
+        legend_items.append(("公單元 (先行)", "#999", None))
     text_specs = {"title": (title, 50, True, 1.2), "info": ("\n".join(info_lines), 32, False, 1.6), "legend": legend_items}
     sizes = {}
     for k, spec in text_specs.items():
@@ -402,11 +433,17 @@ def build_wall_pdf(panels, info, stages, title, info_lines, font_name=None):
         p = _poly(r)
         ready = d.get("ready")
         if p is not None and len(p) >= 3:
+            if d.get("kind") == "公":
+                c4 = p[:4] if len(p) >= 4 else p
+                ax.plot([c4[0][0], c4[2][0]], [c4[0][1], c4[2][1]], color="#999", lw=0.6, zorder=2.5)
+                ax.plot([c4[1][0], c4[3][0]], [c4[1][1], c4[3][1]], color="#999", lw=0.6, zorder=2.5)
             ax.add_patch(MplPolygon(p, closed=True, facecolor=col, edgecolor="#1B9E3E" if ready else "#444",
                                     lw=2.5 if ready else 0.6, ls="--" if ready else "-"))
         else:
             ax.scatter([r["X"]], [r["Y"]], s=side_pt ** 2, marker="s", color=col, edgecolors="#1B9E3E" if ready else "#444",
                        linewidths=3 if ready else 0.8, zorder=2)
+            if d.get("kind") == "公":   # 跟圖面一樣，公單元畫叉
+                ax.scatter([r["X"]], [r["Y"]], s=(side_pt * 0.95) ** 2, marker="x", color="#999", linewidths=0.8, zorder=2.5)
     has_poly = any(p is not None for p in (_poly(r) for _, r in panels.iterrows()))
     fs = (9 if len(panels) > 120 else 12) if has_poly else float(np.clip(side_pt * 0.42, 7, 22))
     for _, r in panels.iterrows():
@@ -419,8 +456,11 @@ def build_wall_pdf(panels, info, stages, title, info_lines, font_name=None):
         if k in layout:
             pl.draw_text_element(fig, k, text_specs[k], layout[k]["x"], layout[k]["y"], 1.0)
     if "legend" in layout:
-        handles = [Line2D([], [], marker="s", linestyle="", markersize=18, markerfacecolor=c, markeredgecolor="#444") for _, c, h in legend_items[:-1]]
+        n_state = len(stages) + 1
+        handles = [Line2D([], [], marker="s", linestyle="", markersize=18, markerfacecolor=c, markeredgecolor="#444") for _, c, h in legend_items[:n_state]]
         handles.append(Line2D([], [], color="#1B9E3E", lw=3, ls="--"))
+        if has_kind:
+            handles.append(Line2D([], [], marker="X", linestyle="", markersize=18, markerfacecolor="white", markeredgecolor="#999"))
         fig.legend(handles, [l for l, _, _ in legend_items], loc="upper left",
                    bbox_to_anchor=(layout["legend"]["x"], 1 - layout["legend"]["y"]), bbox_transform=fig.transFigure,
                    borderaxespad=0, fontsize=28)
@@ -637,7 +677,7 @@ def render(ctx):
     # ---------- 看板 ----------
     st.markdown("### 📋 單元看板")
     board = pd.DataFrame([{
-        "單元": n, "預定順序": (int(panels.loc[panels["單元"] == n, "預定順序"].iloc[0]) if "預定順序" in panels.columns and pd.notna(panels.loc[panels["單元"] == n, "預定順序"].iloc[0]) else None), "長度(m)": round(lens[panels["單元"] == n].iloc[0] / 1000, 2) if has_len and pd.notna(lens[panels["單元"] == n].iloc[0]) else None,
+        "單元": n, "公/母": info[n].get("kind", ""), "預定順序": (int(panels.loc[panels["單元"] == n, "預定順序"].iloc[0]) if "預定順序" in panels.columns and pd.notna(panels.loc[panels["單元"] == n, "預定順序"].iloc[0]) else None), "長度(m)": round(lens[panels["單元"] == n].iloc[0] / 1000, 2) if has_len and pd.notna(lens[panels["單元"] == n].iloc[0]) else None,
         "進度": info[n]["done_n"] / len(stages), "目前完成": info[n]["current"], "下一步": info[n]["next"] or "—",
         "最後時間": info[n]["last_time"].strftime(TIME_FMT) if pd.notna(info[n]["last_time"]) else "",
         "狀態": info[n]["state"], "相鄰": "、".join(info[n].get("neighbors", [])),
